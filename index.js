@@ -179,7 +179,7 @@ const TOOL_NAME      = 'bosta_orders_upload';    // s1 — الشحن العاد
 const TOOL_NAME_RE   = 'bosta_exchange_export';  // الاسترجاع/الاستبدال — القيمة التاريخية، ٥٦٦ صف من 05-05-2026
 // تاب السجل بيقرا الاتنين — من غير ده الدمج بيقطع تاريخ الموظف نُصّين.
 const LOG_TOOLS      = [TOOL_NAME, TOOL_NAME_RE];
-const WORKER_VERSION = '2.28.0';
+const WORKER_VERSION = '2.29.0';
 const API_VERSION    = '2026-01';
 
 // ─── §CONSTANTS::jobs ───
@@ -2109,6 +2109,9 @@ async function getCatalog(env, opts = {}) {
   const { aliases, error } = await loadAddressAliases(env);
   cat.aliases = aliases;
   cat.aliasesError = error || null;
+  const zr = await loadZoneRules(env);
+  cat.zoneRules = zr.rules;
+  cat.zoneRulesError = zr.error || null;
   return cat;
 }
 
@@ -2329,6 +2332,92 @@ function applyAliasesToText(rawN, aliases) {
     }
   }
   return { textN: add.length ? rawN + ' ' + add.join(' ') : rawN, exactAlt };
+}
+
+// ─── §BOSTA::zoneRules — v2.29.0 (طلب أحمد 07-12-2026) ───
+// قواعد «كلمة في العنوان ← مدينة بوسطة (زون)» — «السيوف = المنتزه» · «الورديان = مينا البصل».
+// 🔴 **قرار بشري صريح، مش تخمين محرك:** القاعدة بتتكتب يدوي وبتتربط بالمحافظة (`cityId`)
+//    فالكلمة نفسها ممكن تبقى في محافظتين بمعنيين («السادات») من غير ما تتلخبط.
+// 🔴 **شغّالة كملاذ أخير بس:** لو المحرك لقى مطابقة منطقة (أو زون محلي)، القاعدة
+//    بتتجاهل نفسها. وأول ما تشتغل بتقفل `findCrossCity` — الاقتراح بتاعه على محافظة
+//    تانية بيبقى ضوضاء قدام دليل محلي صريح (نفس مبدأ v2.4.0).
+// 🔴 **النتيجة رفع بدرجة الزون** (`mode: 'zone'`) بنفس سلّم النزول الموجود، والزون بيتبعت
+//    بالـ `zoneId` ومتحقَّق إنه موجود ومفتوح للتسليم في كتالوج بوسطة الحي — قاعدة
+//    لزون اتشال/اتقفل **ما بتشتغلش** (وبتتعلّم `stale` في `get_zone_rules`).
+// ⚠️ كلمتين لزونين مختلفين في نفس العنوان = **تعارض** → مفيش تطبيق، والصف يستنى الموظف.
+// ⚠️ مطابقة الكلمة بنفس `containsName` (حدود كلمة + ال/و/وال) على نص الخانات بعد المرادفات.
+const ZR_MIN_LEN = 3, ZR_MAX_LEN = 60, ZR_MAX_RULES = 500;
+let zoneRuleMemo = null;
+let zoneRuleTableReady = false;
+
+async function ensureZoneRuleTable(db) {
+  if (zoneRuleTableReady) return;
+  await db.prepare(`CREATE TABLE IF NOT EXISTS address_zone_rules (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    term TEXT NOT NULL,
+    term_n TEXT NOT NULL,
+    city_id TEXT NOT NULL,
+    city_name TEXT,
+    zone_id TEXT NOT NULL,
+    zone_name TEXT,
+    created_by TEXT,
+    created_at TEXT NOT NULL
+  )`).run();
+  zoneRuleTableReady = true;
+}
+
+// نفس عقد `loadAddressAliases`: الفشل مابيوقّفش الرفع، بيتبلّغ في `error`.
+async function loadZoneRules(env, { fresh = false } = {}) {
+  if (!env || !env.DB) return { rules: [], error: null };
+  if (!fresh && zoneRuleMemo && Date.now() - zoneRuleMemo.at < ALIAS_TTL_MS) return zoneRuleMemo.value;
+  try {
+    await ensureZoneRuleTable(env.DB);
+    const { results } = await env.DB.prepare(
+      'SELECT id, term, term_n, city_id, city_name, zone_id, zone_name, created_by, created_at FROM address_zone_rules ORDER BY id'
+    ).all();
+    const value = { rules: (results || []).map(r => ({
+      id: r.id, term: r.term, termN: r.term_n, cityId: r.city_id, cityName: r.city_name || '',
+      zoneId: r.zone_id, zoneName: r.zone_name || '',
+      createdBy: r.created_by || '', createdAt: r.created_at,
+    })), error: null };
+    zoneRuleMemo = { at: Date.now(), value };
+    return value;
+  } catch (e) {
+    console.error('address_zone_rules:', e);
+    return { rules: [], error: String(e.message || e) };
+  }
+}
+
+// بترجّع null (مفيش قاعدة اشتغلت) | { zone, rule } | { conflict: [terms] }
+function applyZoneRules(city, fields, rules) {
+  if (!city || !rules || !rules.length) return null;
+  const hits = [];
+  for (const r of rules) {
+    if (r.cityId !== city.cityId || !r.termN) continue;
+    if (!fields.some(f => containsName(f.textN, r.termN))) continue;
+    const z = (city.zoneIndex || []).find(x => x.zoneId && x.zoneId === r.zoneId);
+    if (!z) continue;                                   // قاعدة قديمة/مقفولة — ما تشتغلش
+    hits.push({ rule: r, zone: z });
+  }
+  if (!hits.length) return null;
+  const ids = new Set(hits.map(h => h.zone.zoneId));
+  if (ids.size > 1) return { conflict: hits.map(h => h.rule.term) };
+  return hits[0];
+}
+
+function zoneRulePlan(city, hit) {
+  const z = hit.zone;
+  const entry = {
+    kind: 'zone', cityId: city.cityId, cityName: city.cityName, cityNameAr: city.cityAr || '',
+    zone: z.zone, zoneAr: z.zoneAr, zoneId: z.zoneId, districtCount: z.count,
+    matchedText: hit.rule.term, fieldLabel: 'قاعدة',
+  };
+  return {
+    mode: 'zone', ambiguous: false,
+    zoneId: z.zoneId, zoneName: z.zone, zoneNameAr: z.zoneAr, zoneDistrictCount: z.count,
+    localZones: [entry], crossCity: [], cityDoubt: false,
+    zoneRule: { id: hit.rule.id, term: hit.rule.term, zoneId: z.zoneId },
+  };
 }
 
 // ─── §BOSTA::addressFields ───
@@ -2641,6 +2730,13 @@ function resolveAddress(order, catalog) {
     //   ① زون جوّه **نفس** المدينة — المدينة صح، والزون بيقصّر القايمة للموظف
     //   ② منطقة أو زون في **مدينة تانية** — دي حالة «المدينة مشكوك فيها»
     const localZones = findLocalZones(city, fields);
+    // 🆕 v2.29.0 — قاعدة «كلمة ← مدينة بوسطة» (ملاذ أخير): بس لو مفيش زون محلي.
+    let zoneRuleConflict = null;
+    if (!localZones.length) {
+      const zr = applyZoneRules(city, fields, catalog.zoneRules);
+      if (zr && zr.zone) return { ...base, ...zoneRulePlan(city, zr) };
+      if (zr && zr.conflict) zoneRuleConflict = zr.conflict;
+    }
     // 🔴 **المطابقة المحلية أسبق — والبحث برّه المحافظة مابيحصلش أصلًا لما تكون
     //    موجودة** (v2.4.0 · قرار أحمد 15-09-2026). الأسماء بتتكرر بين المحافظات:
     //    «السادات» مدينة حقيقية في **المنوفية وفي البحيرة** (مدينتين مختلفتين
@@ -2689,6 +2785,7 @@ function resolveAddress(order, catalog) {
     return {
       ...base, mode: 'province', ambiguous: false,
       localZones, crossCity, cityDoubt,
+      ...(zoneRuleConflict ? { zoneRuleConflict } : {}),
     };
   }
   // ❓ أكتر من مطابقة — **مفيش مرساة هنا عن قصد**: المرشحين متثبّتين أول
@@ -2726,6 +2823,12 @@ function resolveAddress(order, catalog) {
         districtZoneNameAr: pick.zoneAr || '',
       };
     }
+  }
+  // 🆕 v2.29.0 — غموض كل مرشحينه جوّه **نفس** الزون وفيه قاعدة ليه: الزون محسوم.
+  {
+    const zr = applyZoneRules(city, fields, catalog.zoneRules);
+    if (zr && zr.zone && matches.every(m => m.zoneId && m.zoneId === zr.zone.zoneId))
+      return { ...base, ...zoneRulePlan(city, zr) };
   }
   return { ...base, mode: 'province', ambiguous: true };
 }
@@ -3364,6 +3467,9 @@ function buildRow(order, catalog) {
     zoneName:    plan.ok ? (plan.zoneName || null) : null,
     zoneNameAr:  plan.ok ? (plan.zoneNameAr || '') : '',
     zoneDistrictCount: plan.ok ? (plan.zoneDistrictCount || 0) : 0,
+    // 🆕 v2.29.0 — الزون جاي من قاعدة يدوية (`{id, term, zoneId}`) · أو تعارض كلمتين
+    zoneRule:    plan.ok ? (plan.zoneRule || null) : null,
+    zoneRuleConflict: plan.ok ? (plan.zoneRuleConflict || null) : null,
     // 🔴 زون المنطقة **المطابقة** (`mode: 'district'`) — للعرض بس (عمود
     //    «مدينة بوسطة»). مش `zoneId`/`zoneName` فوق: دول درجة الرفع الفعلية،
     //    وده مجرد معلومة عن المنطقة اللي `districtId` بيشاور عليها.
@@ -3525,6 +3631,7 @@ async function uploadOne(env, token, order, catalog, override) {
     row.addressDegree  = addressDegree(m);
     row.districtSent   = (m === 'district' || m === 'zoneName') ? planUsed.districtName : null;
     row.zoneSent       = m === 'zone' ? (planUsed.zoneName || null) : null;
+    row.zoneRule       = (m === 'zone' && planUsed.zoneRule && planUsed.zoneRule.zoneId === planUsed.zoneId) ? planUsed.zoneRule.term : null;
     return doc;
   };
 
@@ -3621,6 +3728,7 @@ async function logRow(env, row, employee, job = S1_JOB) {
         bosta_id:        row.bostaId,
         district_sent:   row.districtSent,
         zone_sent:       row.zoneSent || null,
+        zone_rule:       row.zoneRule || null,   // v2.29.0 — الزون جاي من قاعدة يدوية
         city_sent:       row.citySent,
         // تدخّل المدينة يتسجّل عشان نقيس تكراره — الحالات اللي بتتكرر هي
         // المرشحة تتحوّل لصف في جدول المحافظات بدل تدخّل يدوي كل مرة
@@ -4085,6 +4193,7 @@ async function uploadOneRE(env, token, order, catalog, job, override) {
     row.addressDegree = addressDegree(m);
     row.districtSent  = (m === 'district' || m === 'zoneName') ? planUsed.districtName : null;
     row.zoneSent      = m === 'zone' ? (planUsed.zoneName || null) : null;
+    row.zoneRule      = (m === 'zone' && planUsed.zoneRule && planUsed.zoneRule.zoneId === planUsed.zoneId) ? planUsed.zoneRule.term : null;
     return doc;
   };
 
@@ -4349,6 +4458,8 @@ function buildReRow(order, catalog, job, cycleAnalysis) {
     zoneName:     plan.ok ? (plan.zoneName || null) : null,
     zoneNameAr:   plan.ok ? (plan.zoneNameAr || '') : '',
     zoneDistrictCount: plan.ok ? (plan.zoneDistrictCount || 0) : 0,
+    zoneRule:    plan.ok ? (plan.zoneRule || null) : null,
+    zoneRuleConflict: plan.ok ? (plan.zoneRuleConflict || null) : null,
     // 🔴 نفس `§UPLOAD::buildRow` بالحرف — زون المنطقة المطابقة، للعرض بس
     districtZoneId:     plan.ok ? (plan.districtZoneId || null) : null,
     districtZoneName:   plan.ok ? (plan.districtZoneName || null) : null,
@@ -5099,6 +5210,7 @@ export default {
               degree_forced: r.degreeForced,
               district_sent: r.districtSent,
               zone_sent: r.zoneSent || null,
+              zone_rule: r.zoneRule || null,
               codSent: r.codSent,
               codClipped: r.codClipped,
               codRemainder: r.codRemainder,
@@ -5496,6 +5608,65 @@ export default {
         const after = await loadAddressAliases(env, { fresh: true });
         return json({ ok: true, aliases: after.aliases.map(a => ({ id: a.id, term: a.term, alias: a.alias,
                      createdBy: a.createdBy, createdAt: a.createdAt })) }, 200, request);
+      }
+      // ──────────────────────────────────────────────────────────────
+
+      // ─── §ZONE-RULES (v2.29.0) ───────────────────────────────────
+      // قواعد «كلمة ← مدينة بوسطة (زون)» — شوف §BOSTA::zoneRules.
+      const zrOut = (a) => ({ id: a.id, term: a.term, cityId: a.cityId, cityName: a.cityName,
+        zoneId: a.zoneId, zoneName: a.zoneName, createdBy: a.createdBy, createdAt: a.createdAt, stale: !!a.stale });
+      const zrList = async () => {
+        const { rules, error } = await loadZoneRules(env, { fresh: true });
+        let cat = null;
+        try { cat = await getCatalogRaw(env); ensureNormalized(cat); } catch (_) { /* stale مجهول */ }
+        return { error, list: rules.map(r => {
+          const c = cat && cat.cities.find(x => x.cityId === r.cityId);
+          const ok = !!(c && (c.zoneIndex || []).some(z => z.zoneId === r.zoneId));
+          return zrOut({ ...r, stale: cat ? !ok : false });
+        }) };
+      };
+      if (action === 'get_zone_rules') {
+        const { error, list } = await zrList();
+        return json({ ok: !error, error, max: ZR_MAX_RULES, rules: list }, error ? 500 : 200, request);
+      }
+      if (action === 'add_zone_rule') {
+        if (request.method !== 'POST') return json({ error: 'POST required' }, 405, request);
+        const body = await request.json().catch(() => ({}));
+        const term = String(body.term || '').trim(), termN = normText(term);
+        const cityId = String(body.cityId || ''), zoneId = String(body.zoneId || '');
+        const bad = (m) => json({ ok: false, error: m }, 400, request);
+        if (!termN) return bad('الكلمة مطلوبة');
+        if (termN.length < ZR_MIN_LEN) return bad(`الكلمة لازم تبقى ${ZR_MIN_LEN} حروف على الأقل`);
+        if (term.length > ZR_MAX_LEN) return bad(`أقصى طول للكلمة ${ZR_MAX_LEN} حرف`);
+        if (!cityId || !zoneId) return bad('المحافظة والمدينة مطلوبين');
+        const cat = await getCatalogRaw(env); ensureNormalized(cat);
+        const city = cat.cities.find(c => c.cityId === cityId);
+        if (!city) return bad('المحافظة مش موجودة في كتالوج بوسطة');
+        const z = (city.zoneIndex || []).find(x => x.zoneId === zoneId);
+        if (!z) return bad('المدينة دي مش تابعة للمحافظة المختارة (أو كل مناطقها مقفولة للتسليم)');
+        const cur = await loadZoneRules(env, { fresh: true });
+        if (cur.error) return json({ ok: false, error: cur.error }, 500, request);
+        if (cur.rules.length >= ZR_MAX_RULES) return bad(`وصلت الحد الأقصى (${ZR_MAX_RULES} قاعدة)`);
+        if (cur.rules.some(r => r.termN === termN && r.cityId === cityId))
+          return bad('فيه قاعدة بنفس الكلمة في نفس المحافظة — احذفها الأول لو عايز تغيّرها');
+        await env.DB.prepare(
+          'INSERT INTO address_zone_rules (term, term_n, city_id, city_name, zone_id, zone_name, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
+        ).bind(term, termN, cityId, city.cityName, zoneId, z.zone || z.zoneAr || '',
+               String(body.employee || '').slice(0, 80) || null, new Date().toISOString()).run();
+        zoneRuleMemo = null;
+        const { list } = await zrList();
+        return json({ ok: true, rules: list }, 200, request);
+      }
+      if (action === 'delete_zone_rule') {
+        if (request.method !== 'POST') return json({ error: 'POST required' }, 405, request);
+        const body = await request.json().catch(() => ({}));
+        const id = Number(body.id);
+        if (!Number.isInteger(id) || id <= 0) return json({ ok: false, error: 'id غير صالح' }, 400, request);
+        await ensureZoneRuleTable(env.DB);
+        await env.DB.prepare('DELETE FROM address_zone_rules WHERE id = ?').bind(id).run();
+        zoneRuleMemo = null;
+        const { list } = await zrList();
+        return json({ ok: true, rules: list }, 200, request);
       }
       // ──────────────────────────────────────────────────────────────
 
