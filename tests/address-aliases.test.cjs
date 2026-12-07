@@ -58,6 +58,23 @@ ok(!r.textN.includes(api.normText('جججج')), '⑦ مفيش تعدية');
   const bad = { DB: { prepare: () => { throw new Error('d1 down'); } } };
   l = await api.loadAddressAliases(bad, { fresh: true });
   ok(l.aliases.length === 0 && /d1 down/.test(l.error), '⑧ فشل D1 بيتبلّغ');
+})();
+
+// ⑨ إنجليزي: Somoha = Smouha (عنوان #69330) — وعربي↔إنجليزي كمان
+(async () => {
+  await new Promise(r => setTimeout(r, 50));
+  const mkA = () => { const c = { cities:[{ cityId:'Jrb6X6ucjiYgMP4T7', cityName:'Alexandria', cityAr:'الإسكندرية', districts:[
+    D('s1','Smouha','سموحه'), D('s2','Sidi Gaber','سيدي جابر') ]}]}; api.ensureNormalized(c); return c; };
+  const o = { shippingAddress:{ city:'Alexandria', address1:'21kamal Eldin Salah,Somoha', province:'Alexandria', provinceCode:'ALX' } };
+  let c = mkA(); c.aliases = [];
+  let p = api.resolveAddress(o, c);
+  ok(p.mode !== 'district', '⑨ من غير قاعدة: لا مطابقة');
+  c = mkA(); c.aliases = [rule('Somoha','Smouha')];
+  p = api.resolveAddress(o, c);
+  ok(p.mode === 'district' && p.districtId === 's1', '⑨ إنجليزي Somoha=Smouha: ' + p.mode);
+  c = mkA(); c.aliases = [rule('Somoha','سموحه')];
+  p = api.resolveAddress(o, c);
+  ok(p.mode === 'district' && p.districtId === 's1', '⑨ إنجليزي↔عربي');
   console.log(`${pass} passed, ${fail} failed`);
   process.exit(fail ? 1 : 0);
 })();
