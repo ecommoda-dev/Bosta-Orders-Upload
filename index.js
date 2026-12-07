@@ -179,7 +179,7 @@ const TOOL_NAME      = 'bosta_orders_upload';    // s1 — الشحن العاد
 const TOOL_NAME_RE   = 'bosta_exchange_export';  // الاسترجاع/الاستبدال — القيمة التاريخية، ٥٦٦ صف من 05-05-2026
 // تاب السجل بيقرا الاتنين — من غير ده الدمج بيقطع تاريخ الموظف نُصّين.
 const LOG_TOOLS      = [TOOL_NAME, TOOL_NAME_RE];
-const WORKER_VERSION = '2.29.0';
+const WORKER_VERSION = '2.29.1';
 const API_VERSION    = '2026-01';
 
 // ─── §CONSTANTS::jobs ───
@@ -2363,6 +2363,11 @@ async function ensureZoneRuleTable(db) {
     created_by TEXT,
     created_at TEXT NOT NULL
   )`).run();
+  // v2.29.1: الاسم العربي بيتخزّن مع القاعدة. ALTER مش idempotent في SQLite — الخطأ «duplicate column» متوقّع ومتجاهَل.
+  for (const col of ['city_name_ar', 'zone_name_ar']) {
+    try { await db.prepare(`ALTER TABLE address_zone_rules ADD COLUMN ${col} TEXT`).run(); }
+    catch (e) { if (!/duplicate column/i.test(String(e && e.message))) throw e; }
+  }
   zoneRuleTableReady = true;
 }
 
@@ -2373,11 +2378,11 @@ async function loadZoneRules(env, { fresh = false } = {}) {
   try {
     await ensureZoneRuleTable(env.DB);
     const { results } = await env.DB.prepare(
-      'SELECT id, term, term_n, city_id, city_name, zone_id, zone_name, created_by, created_at FROM address_zone_rules ORDER BY id'
+      'SELECT id, term, term_n, city_id, city_name, city_name_ar, zone_id, zone_name, zone_name_ar, created_by, created_at FROM address_zone_rules ORDER BY id'
     ).all();
     const value = { rules: (results || []).map(r => ({
-      id: r.id, term: r.term, termN: r.term_n, cityId: r.city_id, cityName: r.city_name || '',
-      zoneId: r.zone_id, zoneName: r.zone_name || '',
+      id: r.id, term: r.term, termN: r.term_n, cityId: r.city_id, cityName: r.city_name || '', cityNameAr: r.city_name_ar || '',
+      zoneId: r.zone_id, zoneName: r.zone_name || '', zoneNameAr: r.zone_name_ar || '',
       createdBy: r.created_by || '', createdAt: r.created_at,
     })), error: null };
     zoneRuleMemo = { at: Date.now(), value };
@@ -5614,6 +5619,7 @@ export default {
       // ─── §ZONE-RULES (v2.29.0) ───────────────────────────────────
       // قواعد «كلمة ← مدينة بوسطة (زون)» — شوف §BOSTA::zoneRules.
       const zrOut = (a) => ({ id: a.id, term: a.term, cityId: a.cityId, cityName: a.cityName,
+        cityNameAr: a.cityNameAr || '', zoneNameAr: a.zoneNameAr || '',
         zoneId: a.zoneId, zoneName: a.zoneName, createdBy: a.createdBy, createdAt: a.createdAt, stale: !!a.stale });
       const zrList = async () => {
         const { rules, error } = await loadZoneRules(env, { fresh: true });
@@ -5622,7 +5628,10 @@ export default {
         return { error, list: rules.map(r => {
           const c = cat && cat.cities.find(x => x.cityId === r.cityId);
           const ok = !!(c && (c.zoneIndex || []).some(z => z.zoneId === r.zoneId));
-          return zrOut({ ...r, stale: cat ? !ok : false });
+          // الاسم العربي: المخزّن أولًا، وللقواعد القديمة (قبل v2.29.1) بيتكمّل من الكتالوج الحي
+          const zz = ok ? c.zoneIndex.find(z => z.zoneId === r.zoneId) : null;
+          return zrOut({ ...r, cityNameAr: r.cityNameAr || (c && c.cityAr) || '',
+            zoneNameAr: r.zoneNameAr || (zz && zz.zoneAr) || '', stale: cat ? !ok : false });
         }) };
       };
       if (action === 'get_zone_rules') {
@@ -5650,8 +5659,8 @@ export default {
         if (cur.rules.some(r => r.termN === termN && r.cityId === cityId))
           return bad('فيه قاعدة بنفس الكلمة في نفس المحافظة — احذفها الأول لو عايز تغيّرها');
         await env.DB.prepare(
-          'INSERT INTO address_zone_rules (term, term_n, city_id, city_name, zone_id, zone_name, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
-        ).bind(term, termN, cityId, city.cityName, zoneId, z.zone || z.zoneAr || '',
+          'INSERT INTO address_zone_rules (term, term_n, city_id, city_name, city_name_ar, zone_id, zone_name, zone_name_ar, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+        ).bind(term, termN, cityId, city.cityName, city.cityAr || '', zoneId, z.zone || z.zoneAr || '', z.zoneAr || '',
                String(body.employee || '').slice(0, 80) || null, new Date().toISOString()).run();
         zoneRuleMemo = null;
         const { list } = await zrList();
