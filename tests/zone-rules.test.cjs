@@ -110,6 +110,14 @@ ok(row.mode === 'zone' && row.zoneRule && row.zoneRule.term === 'الورديا�
   ok(l.rules.length === 0 && !l.error, '⑬ بلا DB');
   l = await api.loadZoneRules({ DB: { prepare: () => { throw new Error('d1 down'); } } }, { fresh: true });
   ok(l.rules.length === 0 && /d1 down/.test(l.error), '⑬ فشل D1 بيتبلّغ');
+  // ⑭ v2.29.1: الاسم العربي بيتقرا من D1، وALTER «duplicate column» متجاهَل (الجدول متعمل قبل كده)
+  const sqls = [];
+  const dbA = { prepare: (q) => ({ run: async () => { sqls.push(q); if (/ALTER/.test(q)) throw new Error('duplicate column name: city_name_ar'); },
+    all: async () => ({ results: [{ id:1, term:'السيوف', term_n:'السيوف', city_id:ALX, city_name:'Alexandria', city_name_ar:'الإسكندرية',
+      zone_id:MONT, zone_name:'ElMontazah', zone_name_ar:'المنتزه', created_by:'a', created_at:'2026-12-07' }] }) }) };
+  l = await api.loadZoneRules({ DB: dbA }, { fresh: true });
+  ok(!l.error && l.rules[0].cityNameAr === 'الإسكندرية' && l.rules[0].zoneNameAr === 'المنتزه', '⑭ الاسم العربي بيتقرا: ' + JSON.stringify(l));
+  ok(sqls.filter(q => /ALTER/.test(q)).length === 2, '⑭ ALTER للعمودين');
   console.log(`zone-rules: ${pass} passed, ${fail} failed`);
   process.exit(fail ? 1 : 0);
 })();
