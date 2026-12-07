@@ -179,7 +179,7 @@ const TOOL_NAME      = 'bosta_orders_upload';    // s1 — الشحن العاد
 const TOOL_NAME_RE   = 'bosta_exchange_export';  // الاسترجاع/الاستبدال — القيمة التاريخية، ٥٦٦ صف من 05-05-2026
 // تاب السجل بيقرا الاتنين — من غير ده الدمج بيقطع تاريخ الموظف نُصّين.
 const LOG_TOOLS      = [TOOL_NAME, TOOL_NAME_RE];
-const WORKER_VERSION = '2.27.0';
+const WORKER_VERSION = '2.28.0';
 const API_VERSION    = '2026-01';
 
 // ─── §CONSTANTS::jobs ───
@@ -2100,7 +2100,19 @@ function normalizeCatalog(raw) {
 }
 
 // ─── §BOSTA::getCatalog ───
-async function getCatalog(env, { force = false } = {}) {
+// 🆕 v2.28.0 — الكتالوج بيرجع ومعاه `aliases` (قاموس مرادفات العنوان). الكتالوج
+//    نفسه متكاش في ذاكرة الـ isolate، فالـ aliases بتتكتب عليه **مع كل نداء**
+//    (مش بتتورّث من الكاش) — وده بيخلّي كل مسارات `resolveAddress` (القراءة ·
+//    الرفع · R/E) تقرا نفس القاموس من غير ما أي دالة تاخد وسيط جديد.
+async function getCatalog(env, opts = {}) {
+  const cat = await getCatalogRaw(env, opts);
+  const { aliases, error } = await loadAddressAliases(env);
+  cat.aliases = aliases;
+  cat.aliasesError = error || null;
+  return cat;
+}
+
+async function getCatalogRaw(env, { force = false } = {}) {
   if (!force) {
     const cached = await readCatalogCache(env);
     if (cached) return cached;
@@ -2238,7 +2250,7 @@ function matchZonesIn(city, fields) {
           zone: z.zone, zoneAr: z.zoneAr, zoneId: z.zoneId || null, count: z.count,
           tier: f.tier, field: f.key, fieldLabel: f.label,
           matched: n, matchedText: n === z.nameArN ? z.zoneAr : z.zone,
-          exact: ftext === n, generic: !!z.generic,
+          exact: (f.rawN ?? ftext) === n || (f.exactAlt || []).includes(n), generic: !!z.generic,
         };
         const key = z.nameN + '|' + z.nameArN;
         const prev = best.get(key);
@@ -2250,19 +2262,93 @@ function matchZonesIn(city, fields) {
   return [...best.values()].sort(betterHit);
 }
 
+// ─── §BOSTA::addressAliases — v2.28.0 (طلب أحمد 07-12-2026) ───
+// قاموس مرادفات يدوي: «فليمنج = فليمينج». العميل بيكتب الاسم بصيغة والكتالوج
+// عنده صيغة تانية (فليمينج)، والمحرك بيدوّر على الاسم الحرفي فبيقول «مفيش مطابقة».
+// 🔴 **القاعدة اتجاهين** (مساواة مش استبدال): لو العنوان فيه أي طرف، بنضيف الطرف
+//    التاني لنص الخانة **قبل** المطابقة. الإضافة (مش الاستبدال) هي اللي بتخلّي
+//    القاموس شغّال سواء الكتالوج بيكتب الصيغة دي أو دي — والمحرك نفسه
+//    (`containsName` · الترجيح · `dominates`) ما اتلمسش، فالقاموس **بيوسّع المدخل
+//    بس** وكل حرّاس التغطية والغموض والمدينة المشكوك فيها شغّالين عليه عادي.
+// 🔴 **المطابقة الناتجة تعتبر «تطابق كامل» لو الخانة كلها = أحد الطرفين** (`exactAlt`)،
+//    وإلا الإضافة كانت هتخلّي «فليمنج» لوحدها جزئية بعد ما كانت كاملة.
+// ⚠️ تمريرة واحدة، مفيش سلاسل (أ=ب · ب=ج لا تعني أ=ج) — التعدية كانت هتفتح باب
+//    مطابقات لم يكتبها حد.
+// ⚠️ التخزين في D1 (جدول `address_aliases` بيتعمل أول استخدام) — مشترك بين هبّ
+//    الشحن والمخزن لأن الـ Worker واحد.
+const ALIAS_MIN_LEN = 3, ALIAS_MAX_LEN = 60, ALIAS_MAX_RULES = 500, ALIAS_TTL_MS = 30000;
+let aliasMemo = null;      // { at, value } — بيتمسح مع أي كتابة
+let aliasTableReady = false;
+
+async function ensureAliasTable(db) {
+  if (aliasTableReady) return;
+  await db.prepare(`CREATE TABLE IF NOT EXISTS address_aliases (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    term TEXT NOT NULL,
+    alias TEXT NOT NULL,
+    term_n TEXT NOT NULL,
+    alias_n TEXT NOT NULL,
+    created_by TEXT,
+    created_at TEXT NOT NULL
+  )`).run();
+  aliasTableReady = true;
+}
+
+// بترجّع { aliases: [{id, term, alias, termN, aliasN, createdBy, createdAt}], error }.
+// ❌ الفشل مابيوقّفش الرفع (القاموس تحسين مطابقة مش شرط أمان) — بس **بيتبلّغ**
+//    في `error` عشان الشاشة تقوله بدل ما المطابقة تضعف في صمت.
+async function loadAddressAliases(env, { fresh = false } = {}) {
+  if (!env || !env.DB) return { aliases: [], error: null };
+  if (!fresh && aliasMemo && Date.now() - aliasMemo.at < ALIAS_TTL_MS) return aliasMemo.value;
+  try {
+    await ensureAliasTable(env.DB);
+    const { results } = await env.DB.prepare(
+      'SELECT id, term, alias, term_n, alias_n, created_by, created_at FROM address_aliases ORDER BY id'
+    ).all();
+    const value = { aliases: (results || []).map(r => ({
+      id: r.id, term: r.term, alias: r.alias, termN: r.term_n, aliasN: r.alias_n,
+      createdBy: r.created_by || '', createdAt: r.created_at,
+    })), error: null };
+    aliasMemo = { at: Date.now(), value };
+    return value;
+  } catch (e) {
+    console.error('address_aliases:', e);
+    return { aliases: [], error: String(e.message || e) };
+  }
+}
+
+// توسيع نص خانة واحدة. بيرجّع { textN, exactAlt }.
+function applyAliasesToText(rawN, aliases) {
+  if (!rawN || !aliases || !aliases.length) return { textN: rawN, exactAlt: [] };
+  const add = [], exactAlt = [];
+  for (const r of aliases) {
+    for (const [a, b] of [[r.termN, r.aliasN], [r.aliasN, r.termN]]) {
+      if (!a || !b) continue;
+      if (rawN === a) exactAlt.push(b);
+      if (containsName(rawN, a) && !containsName(rawN, b) && !add.includes(b)) add.push(b);
+    }
+  }
+  return { textN: add.length ? rawN + ' ' + add.join(' ') : rawN, exactAlt };
+}
+
 // ─── §BOSTA::addressFields ───
 // خانات العنوان **منفصلة ومرتّبة بالأخصّية** — مش نص واحد ملزوق.
 // 🔴 اللزق كان بيلغي المعلومة اللي بتحسم المطابقة: `city` = "سيدي سالم" أخصّ
 //    بمراحل من ذكر "كفر الشيخ" وسط `address1`. من غير الترتيب ده الترجيح
 //    بيرجع للطول، والطول بيكسب للمحافظة على المركز.
-function addressFields(sa) {
+function addressFields(sa, aliases) {
   // ⚠️ `textN` بتتحسب هنا مرة واحدة عن قصد — `findCrossCity` بيلف على ٢٨ مدينة،
   //    وتطبيع النص جوّه اللفة كان بيتكرر ٢٨ مرة لكل أوردر بلا داعي.
   return [
     { key: 'city',     label: 'مدينة شوبيفاي', text: sa.city     || '' },
     { key: 'address1', label: 'العنوان',        text: sa.address1 || '' },
     { key: 'address2', label: 'العنوان ٢',      text: sa.address2 || '' },
-  ].filter(f => f.text).map((f, i) => ({ ...f, tier: i, textN: normText(f.text) }));
+  ].filter(f => f.text).map((f, i) => {
+    const rawN = normText(f.text);
+    // 🆕 v2.28.0: مرادفات يدوية — `rawN` بيفضل النص الأصلي (للتطابق الكامل)
+    const { textN, exactAlt } = applyAliasesToText(rawN, aliases);
+    return { ...f, tier: i, rawN, textN, exactAlt };
+  });
 }
 
 // ─── §BOSTA::rankHits ───
@@ -2334,7 +2420,7 @@ function matchDistrictsIn(city, fields, zoneOnly, sourceList) {
           zoneAr: d.zoneAr, zoneId: d.zoneId || null,
           tier: f.tier, field: f.key, fieldLabel: f.label,
           matched: n, matchedText: isAr ? d.nameAr : d.name,
-          exact: ftext === n, generic: !!d.generic,
+          exact: (f.rawN ?? ftext) === n || (f.exactAlt || []).includes(n), generic: !!d.generic,
         };
         const prev = best.get(d.id);
         if (!prev || betterHit(hit, prev) < 0) best.set(d.id, hit);
@@ -2462,7 +2548,7 @@ function resolveAddress(order, catalog) {
          || PROVINCE_BY_NAME.get(String(provinceRaw).toLowerCase())
          || null;
 
-  const fields = addressFields(sa);
+  const fields = addressFields(sa, catalog.aliases);
 
   // North Coast — مدينة بوسطة مالهاش مقابل في شوبيفاي
   const normAddr = fields.map(f => f.textN).join(' ');
@@ -5359,6 +5445,57 @@ export default {
         })));
 
         return json({ ok: true, count: orders.length, updatedTo: job.nextStatus }, 200, request);
+      }
+      // ──────────────────────────────────────────────────────────────
+
+      // ─── §ADDRESS-ALIASES (v2.28.0) ───────────────────────────────
+      // قاموس مرادفات العنوان — الاتنين (get/add/delete) على نفس الـ Worker فالهبّين
+      // (الشحن والمخزن) بيشوفوا نفس القاموس. بيأثر على **المطابقة بس** (شوف
+      // §BOSTA::addressAliases) — مفيش أي نداء لبوسطة أو شوبيفاي هنا.
+      if (action === 'get_aliases') {
+        const { aliases, error } = await loadAddressAliases(env, { fresh: true });
+        return json({ ok: !error, error, max: ALIAS_MAX_RULES,
+          aliases: aliases.map(a => ({ id: a.id, term: a.term, alias: a.alias,
+                                       createdBy: a.createdBy, createdAt: a.createdAt })) }, error ? 500 : 200, request);
+      }
+
+      if (action === 'add_alias') {
+        if (request.method !== 'POST') return json({ error: 'POST required' }, 405, request);
+        const body = await request.json().catch(() => ({}));
+        const term = String(body.term || '').trim(), alias = String(body.alias || '').trim();
+        const termN = normText(term), aliasN = normText(alias);
+        const bad = (m) => json({ ok: false, error: m }, 400, request);
+        if (!termN || !aliasN) return bad('الكلمتين مطلوبين');
+        if (termN.length < ALIAS_MIN_LEN || aliasN.length < ALIAS_MIN_LEN)
+          return bad(`كل كلمة لازم تبقى ${ALIAS_MIN_LEN} حروف على الأقل`);
+        if (term.length > ALIAS_MAX_LEN || alias.length > ALIAS_MAX_LEN)
+          return bad(`أقصى طول للكلمة ${ALIAS_MAX_LEN} حرف`);
+        if (termN === aliasN) return bad('الكلمتين متطابقتين بعد التطبيع — مفيش فايدة من القاعدة دي');
+        const cur = await loadAddressAliases(env, { fresh: true });
+        if (cur.error) return json({ ok: false, error: cur.error }, 500, request);
+        if (cur.aliases.length >= ALIAS_MAX_RULES) return bad(`وصلت الحد الأقصى (${ALIAS_MAX_RULES} قاعدة)`);
+        if (cur.aliases.some(a => (a.termN === termN && a.aliasN === aliasN) || (a.termN === aliasN && a.aliasN === termN)))
+          return bad('القاعدة دي موجودة قبل كده');
+        await env.DB.prepare(
+          'INSERT INTO address_aliases (term, alias, term_n, alias_n, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?)'
+        ).bind(term, alias, termN, aliasN, String(body.employee || '').slice(0, 80) || null, new Date().toISOString()).run();
+        aliasMemo = null;
+        const after = await loadAddressAliases(env, { fresh: true });
+        return json({ ok: true, aliases: after.aliases.map(a => ({ id: a.id, term: a.term, alias: a.alias,
+                     createdBy: a.createdBy, createdAt: a.createdAt })) }, 200, request);
+      }
+
+      if (action === 'delete_alias') {
+        if (request.method !== 'POST') return json({ error: 'POST required' }, 405, request);
+        const body = await request.json().catch(() => ({}));
+        const id = Number(body.id);
+        if (!Number.isInteger(id) || id <= 0) return json({ ok: false, error: 'id غير صالح' }, 400, request);
+        await ensureAliasTable(env.DB);
+        await env.DB.prepare('DELETE FROM address_aliases WHERE id = ?').bind(id).run();
+        aliasMemo = null;
+        const after = await loadAddressAliases(env, { fresh: true });
+        return json({ ok: true, aliases: after.aliases.map(a => ({ id: a.id, term: a.term, alias: a.alias,
+                     createdBy: a.createdBy, createdAt: a.createdAt })) }, 200, request);
       }
       // ──────────────────────────────────────────────────────────────
 
