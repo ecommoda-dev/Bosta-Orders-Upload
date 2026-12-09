@@ -179,7 +179,7 @@ const TOOL_NAME      = 'bosta_orders_upload';    // s1 — الشحن العاد
 const TOOL_NAME_RE   = 'bosta_exchange_export';  // الاسترجاع/الاستبدال — القيمة التاريخية، ٥٦٦ صف من 05-05-2026
 // تاب السجل بيقرا الاتنين — من غير ده الدمج بيقطع تاريخ الموظف نُصّين.
 const LOG_TOOLS      = [TOOL_NAME, TOOL_NAME_RE];
-const WORKER_VERSION = '2.30.0';
+const WORKER_VERSION = '2.31.0';
 const API_VERSION    = '2026-01';
 
 // ─── §CONSTANTS::jobs ───
@@ -2430,6 +2430,17 @@ function zoneRulePlan(city, hit) {
 // 🔴 اللزق كان بيلغي المعلومة اللي بتحسم المطابقة: `city` = "سيدي سالم" أخصّ
 //    بمراحل من ذكر "كفر الشيخ" وسط `address1`. من غير الترتيب ده الترجيح
 //    بيرجع للطول، والطول بيكسب للمحافظة على المركز.
+// 🆕 v2.31.0 (طلب أحمد · #69913) — «4 ش 60سيدي بشر قبلي» ← «4 ش 60 سيدي بشر قبلي».
+//    العميل بيلزّق رقم الشارع/العقار في أول اسم المنطقة، و`containsName` بيدوّر على
+//    حدود كلمة فالمنطقة ما بتتلقاش. الفصل **على جانب العنوان بس** وبين رقم وحرف
+//    **عربي** بس (مش لاتيني: «B1» و«10th» أسماء كتالوج) — الكتالوج ما اتلمسش،
+//    والنص اللي بيروح لبوسطة (`firstLine`) ما بيتغيّرش.
+function splitDigitsFromArabic(s) {
+  return String(s || '')
+    .replace(/([0-9٠-٩])([\u0621-\u064A\u0671-\u06D3])/g, '$1 $2')
+    .replace(/([\u0621-\u064A\u0671-\u06D3])([0-9٠-٩])/g, '$1 $2');
+}
+
 function addressFields(sa, aliases) {
   // ⚠️ `textN` بتتحسب هنا مرة واحدة عن قصد — `findCrossCity` بيلف على ٢٨ مدينة،
   //    وتطبيع النص جوّه اللفة كان بيتكرر ٢٨ مرة لكل أوردر بلا داعي.
@@ -2438,7 +2449,7 @@ function addressFields(sa, aliases) {
     { key: 'address1', label: 'العنوان',        text: sa.address1 || '' },
     { key: 'address2', label: 'العنوان ٢',      text: sa.address2 || '' },
   ].filter(f => f.text).map((f, i) => {
-    const rawN = normText(f.text);
+    const rawN = normText(splitDigitsFromArabic(f.text));
     // 🆕 v2.28.0: مرادفات يدوية — `rawN` بيفضل النص الأصلي (للتطابق الكامل)
     const { textN, exactAlt } = applyAliasesToText(rawN, aliases);
     return { ...f, tier: i, rawN, textN, exactAlt };
