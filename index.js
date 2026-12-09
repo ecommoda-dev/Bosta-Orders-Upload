@@ -179,7 +179,7 @@ const TOOL_NAME      = 'bosta_orders_upload';    // s1 — الشحن العاد
 const TOOL_NAME_RE   = 'bosta_exchange_export';  // الاسترجاع/الاستبدال — القيمة التاريخية، ٥٦٦ صف من 05-05-2026
 // تاب السجل بيقرا الاتنين — من غير ده الدمج بيقطع تاريخ الموظف نُصّين.
 const LOG_TOOLS      = [TOOL_NAME, TOOL_NAME_RE];
-const WORKER_VERSION = '2.29.1';
+const WORKER_VERSION = '2.30.0';
 const API_VERSION    = '2026-01';
 
 // ─── §CONSTANTS::jobs ───
@@ -2834,6 +2834,34 @@ function resolveAddress(order, catalog) {
     const zr = applyZoneRules(city, fields, catalog.zoneRules);
     if (zr && zr.zone && matches.every(m => m.zoneId && m.zoneId === zr.zone.zoneId))
       return { ...base, ...zoneRulePlan(city, zr) };
+  }
+  // 🆕 v2.30.0 (09-12-2026 · طلب أحمد · #69796) — **كل المرشحين في نفس الزون
+  //    (= «المدينة» في العرض)** → الرفع بالزون تلقائيًا (`mode: 'zone'`،
+  //    «المدينة فقط»). الغموض بين مناطق جوّه زون واحد مابيغيّرش الفرع ولا
+  //    التسعيرة (الزون هو اللي بيحدد الهب)، فمفيش داعي لمراجعة يدوية. ⚠️ لازم
+  //    كل المرشحين يكون ليهم `zoneId` ونفس القيمة — مرشح من غير زون أو بزون
+  //    تاني = غموض حقيقي ويفضل `ambiguous`. وبيتحقق إن الزون في فهرس المدينة
+  //    (نفس شرط `applyZoneRules`) عشان الـ payload بيبعت `zoneId` وبس.
+  {
+    const zid = matches[0].zoneId;
+    if (zid && matches.every(m => m.zoneId === zid)) {
+      const z = (city.zoneIndex || []).find(x => x.zoneId === zid);
+      if (z) {
+        const entry = {
+          kind: 'zone', cityId: city.cityId, cityName: city.cityName, cityNameAr: city.cityAr || '',
+          zone: z.zone, zoneAr: z.zoneAr, zoneId: z.zoneId, districtCount: z.count,
+          matchedText: matches.map(m => m.matchedText).filter(Boolean).join(' · '),
+          fieldLabel: 'مناطق متطابقة في نفس الزون',
+        };
+        return {
+          ...base, mode: 'zone', ambiguous: false,
+          zoneId: z.zoneId, zoneName: z.zone, zoneNameAr: z.zoneAr,
+          zoneDistrictCount: z.count,
+          localZones: [entry], crossCity: [], cityDoubt: false,
+          sameZoneAmbiguity: true,
+        };
+      }
+    }
   }
   return { ...base, mode: 'province', ambiguous: true };
 }
