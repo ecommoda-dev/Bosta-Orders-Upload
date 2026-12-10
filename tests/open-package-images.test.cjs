@@ -14,7 +14,7 @@ let pass = 0, fail = 0;
 const ok = (l, c, x) => { if (c) { pass++; console.log(`  ✅ ${l}`); } else { fail++; console.log(`  ❌ ${l}  →  ${JSON.stringify(x)}`); } };
 const reply = (status, body) => ({ ok: status >= 200 && status < 300, status, text: async () => JSON.stringify(body), json: async () => body,
   headers: { get: () => 'image/png' }, arrayBuffer: async () => new ArrayBuffer(8) });
-const load = (f) => new Function('fetch', 'caches', src + '\nreturn { uploadOneRE, ensureNormalized, getJob, createDeliveryWithImages };')(f, { default: { match: async () => null, put: async () => {} } });
+const load = (f) => new Function('fetch', 'caches', src + '\nreturn { uploadOneRE, ensureNormalized, getJob, createDeliveryWithImages, cycleImageUrls, buildPayloadParts, fetchProductImageUrls };')(f, { default: { match: async () => null, put: async () => {} } });
 
 const D = (id, name, nameAr) => ({ id, name, nameAr, zone: 'Z', zoneAr: '', dropOff: true });
 const catalog = { cities: [{ cityId: 'FceDyHXwpSYYF9zGW', cityName: 'Cairo', cityAr: 'القاهرة', districts: [D('c1', 'Nasr City', 'مدينة نصر')] }] };
@@ -205,6 +205,21 @@ const posts = (log) => log.filter(c => c.u.includes('/deliveries') && !c.u.inclu
     ok('صورة الخارج اتبعتت (deliveryImages)', JSON.parse(p[p.length - 1].body).deliveryImages?.[0]?.images?.length === 1);
     ok('ملحوظة advisory فيها السبب', (row.advisories || []).some(a => /من غير صورة الراجع/.test(a) && /boom/.test(a)), row.advisories);
     ok('proofImage = none', row.proofImage === 'none'); }
+
+  // ─── v2.32.0 (قرار أحمد 10-12-2026): مفيش سقف على صور الطرد الخارج ───
+  console.log('\n⑬ صور الخارج من غير سقف (استبدال + شحن عادي) — وسقف الراجع باقي');
+  { const api = load(async () => reply(200, {}));
+    const rows = (n, p) => Array.from({ length: n }, (_, i) => ({ label: 'S' + i, qty: 1, unitPrice: 100, imageUrl: `https://cdn.shopify.com/${p}${i}.png` }));
+    const exOut = api.cycleImageUrls(rows(2, 'r'), rows(8, 'o'), 'exchange');
+    ok('استبدال: ٨ صور خارجة كلها بتتبعت (مش ٥)', exOut.length === 8, exOut.length);
+    const exFallback = api.cycleImageUrls(rows(7, 'r'), [], 'exchange');
+    ok('استبدال: الخارجة من غير صور ← fallback للراجعة من غير سقف (٧)', exFallback.length === 7, exFallback.length);
+    ok('استرجاع: السقف باقي على صور الراجع (٥ من ٩)', api.cycleImageUrls(rows(9, 'r'), [], 'return').length === 5);
+    const parts = api.buildPayloadParts({ currentCycle: { returnLineItems: { edges: [] } }, outgoingItems: [] }, 'exchange');
+    ok('buildPayloadParts شغّال (حارس إن الاستعلام ما اتكسرش)', Array.isArray(parts.proofImageUrls));
+    const mkShop = (n) => async (url, o = {}) => reply(200, { data: { node: { lineItems: { nodes: Array.from({ length: n }, (_, i) => ({ currentQuantity: 1, image: { url: 'https://cdn.shopify.com/s' + i + '.png' } })) } } } });
+    const s1 = await load(mkShop(9)).fetchProductImageUrls({ SHOP_DOMAIN: 's.myshopify.com' }, 'tok', 'gid://shopify/Order/1');
+    ok('شحن عادي: ٩ صور كلها (مش ٥)', s1.length === 9, s1.length); }
 
   console.log(`\n${pass} عدّى · ${fail} فشل`);
   process.exit(fail ? 1 : 0);

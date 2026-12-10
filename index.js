@@ -179,7 +179,7 @@ const TOOL_NAME      = 'bosta_orders_upload';    // s1 — الشحن العاد
 const TOOL_NAME_RE   = 'bosta_exchange_export';  // الاسترجاع/الاستبدال — القيمة التاريخية، ٥٦٦ صف من 05-05-2026
 // تاب السجل بيقرا الاتنين — من غير ده الدمج بيقطع تاريخ الموظف نُصّين.
 const LOG_TOOLS      = [TOOL_NAME, TOOL_NAME_RE];
-const WORKER_VERSION = '2.31.0';
+const WORKER_VERSION = '2.32.0';
 const API_VERSION    = '2026-01';
 
 // ─── §CONSTANTS::jobs ───
@@ -3147,10 +3147,16 @@ async function createDelivery(env, payload, documented) {
 //    مايتبعتش إلا بعد ما الـ `PUT` يرجع 2xx.
 const OPEN_PKG_IMAGE_TYPE = 'ALLOW_TO_OPEN_THE_PACKAGE';
 
-// 🔴 صورة لكل منتج في الأوردر (مش أول منتج بس) — الداشبورد بيبعت كل الصور في مدخل
-//    واحد، وأوردر فيه منتجين (#59629) كان بيتبعت بصورة واحدة. بالسقف عشان الرد
-//    مايكبرش: حد بوسطة للعدد على الـ API مش معروف.
-const OPEN_PKG_MAX_IMAGES = 5;
+// 🔴 صورة لكل منتج في الأوردر (مش أول منتج بس) — الداشبورد بيبعت كل الصور في مدخل واحد.
+// 🔴 v2.32.0 (قرار أحمد 10-12-2026): **مفيش سقف** على صور الطرد الخارج (`deliveryImages`) —
+//    الشحن العادي والاستبدال. الداشبورد نفسه بيقبل ٧+ صور على Package Info من غير حد ظاهر.
+//    ⚠️ حد الـ API غير مقيس؛ لو بوسطة رفضت عدد كبير الرسالة هتظهر على الصف بدل قص صامت.
+// ⛔ السقف فضل على صور **الراجع** (CRP) بس — `RETURN_PROOF_MAX_IMAGES` تحت. وده مش حد بوسطة:
+//    حد بوسطة الحقيقي على `extraData.businessProofOfReturnedPackages` **٣ صور** (500 ·
+//    «exceeds the allowed length» · مقيس 10-12-2026 على #69718). الإصلاح (collage) لسه
+//    قيد التجربة — راجع «قرارات مؤجلة» في CLAUDE.md. لحد ما يتنفّذ، أوردر راجع فيه ٤ صور
+//    مميزة أو أكتر هيفشل عند بوسطة.
+const RETURN_PROOF_MAX_IMAGES = 5;
 
 async function fetchProductImageUrls(env, token, orderGid) {
   const data = await shopifyGQL(env, token,
@@ -3160,7 +3166,7 @@ async function fetchProductImageUrls(env, token, orderGid) {
   const nodes = data?.data?.node?.lineItems?.nodes || [];
   const active = nodes.filter(n => (n.currentQuantity || 0) > 0 && n.image?.url);
   const pool = active.length ? active : nodes.filter(n => n.image?.url);
-  return [...new Set(pool.map(n => n.image.url))].slice(0, OPEN_PKG_MAX_IMAGES);
+  return [...new Set(pool.map(n => n.image.url))];   // v2.32.0: من غير سقف (الشحن العادي)
 }
 
 async function uploadOpenPackageImage(env, imageUrl) {
@@ -3941,14 +3947,18 @@ function resolveCod(order) {
 //    على الأوردر كله، والقطع الراجعة `currentQuantity = 0`.
 //    استرجاع ← القطع الراجعة · استبدال ← القطع الخارجة (نفس مصدر `goodsValue`)
 //    وfallback للراجعة لو الخارجة مالهاش صور. ⛔ ومفيش رجوع لصور الأوردر العامة.
-const pickImageUrls = (rows) => [...new Set((rows || []).map((r) => r?.imageUrl).filter(Boolean))]
-  .slice(0, OPEN_PKG_MAX_IMAGES);
+// 🔴 v2.32.0: `limit` اختياري — الافتراضي **من غير سقف** (صور الطرد الخارج). صور الراجع
+//    بتتمرّر بـ `RETURN_PROOF_MAX_IMAGES` صراحةً.
+const pickImageUrls = (rows, limit = Infinity) => [...new Set((rows || []).map((r) => r?.imageUrl).filter(Boolean))]
+  .slice(0, limit);
 function cycleImageUrls(returns, outgoing, jobType) {
   if (jobType === JOB_EXCHANGE) {
+    // استبدال: `deliveryImages` = الطرد الخارج (وfallback للراجعة لو الخارجة مالهاش صور) — من غير سقف
     const out = pickImageUrls(outgoing);
-    if (out.length) return out;
+    return out.length ? out : pickImageUrls(returns);
   }
-  return pickImageUrls(returns);
+  // استرجاع: دي صور الراجع نفسها (بتتبعت في businessProofOfReturnedPackages) — السقف باقي
+  return pickImageUrls(returns, RETURN_PROOF_MAX_IMAGES);
 }
 
 // ─── §RE-UPLOAD::buildPayloadParts ───
@@ -3974,7 +3984,7 @@ function buildPayloadParts(order, jobType) {
     // 🔴 صور الدورة نفسها — مش صور الأوردر كله (#57833). §BOSTA::openPackageImages
     imageUrls: cycleImageUrls(returns, outgoing, jobType),
     // 🖼️ صور القطع **الراجعة** دايمًا (حتى في الاستبدال) — بتتبعت في businessProofOfReturnedPackages (v2.26.0)
-    proofImageUrls: pickImageUrls(returns),
+    proofImageUrls: pickImageUrls(returns, RETURN_PROOF_MAX_IMAGES),
     returnCount: countItems(returns),
     returnDescription: describeItems(returns),
     outgoingCount: countItems(outgoing),
