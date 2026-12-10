@@ -179,7 +179,7 @@ const TOOL_NAME      = 'bosta_orders_upload';    // s1 — الشحن العاد
 const TOOL_NAME_RE   = 'bosta_exchange_export';  // الاسترجاع/الاستبدال — القيمة التاريخية، ٥٦٦ صف من 05-05-2026
 // تاب السجل بيقرا الاتنين — من غير ده الدمج بيقطع تاريخ الموظف نُصّين.
 const LOG_TOOLS      = [TOOL_NAME, TOOL_NAME_RE];
-const WORKER_VERSION = '2.31.0';
+const WORKER_VERSION = '2.33.0';
 const API_VERSION    = '2026-01';
 
 // ─── §CONSTANTS::jobs ───
@@ -3147,10 +3147,14 @@ async function createDelivery(env, payload, documented) {
 //    مايتبعتش إلا بعد ما الـ `PUT` يرجع 2xx.
 const OPEN_PKG_IMAGE_TYPE = 'ALLOW_TO_OPEN_THE_PACKAGE';
 
-// 🔴 صورة لكل منتج في الأوردر (مش أول منتج بس) — الداشبورد بيبعت كل الصور في مدخل
-//    واحد، وأوردر فيه منتجين (#59629) كان بيتبعت بصورة واحدة. بالسقف عشان الرد
-//    مايكبرش: حد بوسطة للعدد على الـ API مش معروف.
-const OPEN_PKG_MAX_IMAGES = 5;
+// 🔴 صورة لكل منتج في الأوردر (مش أول منتج بس) — الداشبورد بيبعت كل الصور في مدخل واحد.
+// 🔴 v2.32.0 (قرار أحمد 10-12-2026): **مفيش سقف** على صور الطرد الخارج (`deliveryImages`) —
+//    الشحن العادي والاستبدال. الداشبورد نفسه بيقبل ٧+ صور على Package Info من غير حد ظاهر.
+//    ⚠️ حد الـ API غير مقيس؛ لو بوسطة رفضت عدد كبير الرسالة هتظهر على الصف بدل قص صامت.
+// ⛔ صور **الراجع** (CRP + راجع الاستبدال) حالة تانية: حد بوسطة الحقيقي على
+//    `extraData.businessProofOfReturnedPackages` **٣ صور** (500 · «exceeds the allowed length» ·
+//    مقيس 10-12-2026 على #69718). مفيش قص — الصور الزيادة بتتدمج في collage (v2.33.0 ·
+//    `§BOSTA::proofCollage` تحت).
 
 async function fetchProductImageUrls(env, token, orderGid) {
   const data = await shopifyGQL(env, token,
@@ -3160,7 +3164,7 @@ async function fetchProductImageUrls(env, token, orderGid) {
   const nodes = data?.data?.node?.lineItems?.nodes || [];
   const active = nodes.filter(n => (n.currentQuantity || 0) > 0 && n.image?.url);
   const pool = active.length ? active : nodes.filter(n => n.image?.url);
-  return [...new Set(pool.map(n => n.image.url))].slice(0, OPEN_PKG_MAX_IMAGES);
+  return [...new Set(pool.map(n => n.image.url))];   // v2.32.0: من غير سقف (الشحن العادي)
 }
 
 async function uploadOpenPackageImage(env, imageUrl) {
@@ -3206,7 +3210,11 @@ async function uploadReturnProofImage(env, imageUrl) {
   if (!img.ok) throw new Error(`تنزيل صورة المنتج من شوبيفاي فشل (HTTP ${img.status})`);
   const bytes = await img.arrayBuffer();
   const ctype = img.headers?.get?.('content-type') || 'image/png';
+  return uploadProofBytes(env, bytes, ctype);
+}
 
+// رفع ملف جاهز (صورة أصلية أو collage مبني عندنا) كصورة راجع: signedUrl ← PUT ← مفتاح الملف.
+async function uploadProofBytes(env, bytes, ctype) {
   const sResp = await fetch(`${BOSTA_BASE}/deliveries/signedUrl?type=${RETURN_PROOF_SIGNED_URL_TYPE}`, { method: 'GET', headers: bostaHeaders(env) });
   const sBody = await sResp.json().catch(() => null);
   const signedUrl = sBody?.data?.signedUrl;
@@ -3233,15 +3241,107 @@ async function uploadReturnProofImage(env, imageUrl) {
   return key;
 }
 
+// ─── §BOSTA::proofCollage (v2.33.0 · طلب أحمد · #69718) ───
+// 🔴 بوسطة بتقبل **٣ صور بالكتير** في `businessProofOfReturnedPackages` (الداشبورد بيمنع الرابعة،
+//    والـ API بيرجّع 500 «exceeds the allowed length»). بدل القص: لو الصور المميزة > ٣ بتتوزّع
+//    بالتساوي على ٣ خانات، **الأغلى سعرًا في الخانات المنفردة** والأرخص بتتدمج في صورة واحدة
+//    (٤ قطع = ١+١+٢ · ٥ = ١+٢+٢ · ٦ = ٢+٢+٢). ≤٣ صور = مفيش تغيير خالص.
+//    الدمج بـ Images binding (`env.IMAGES`): قماش أبيض ١٠٠٠×١٠٠٠ ← `draw` لكل منتج في خليته
+//    (`fit: pad` على أبيض) ← PNG. المنتجات **فوق بعض** لما اتنين (طلب أحمد)، وشبكة ٢ أعمدة
+//    لحد ٤ و٣ أعمدة بعدها، والصف الأخير متوسّط. اتجرّب على Worker تجريبي بصور #69718 الحقيقية
+//    (٢٤٠KB · ٦٥٠ms). ⚠️ شحنة حقيقية بالـ collage لسه ما اتعملتش — أول أوردر بعد النشر هو الاختبار.
+//    ⛔ مفيش قص احتياطي لـ٣ (قرار أحمد — مؤجَّل): لو الـ binding غايب أو الدمج فشل، الخانات اللي
+//    اتبنت بس بتتبعت والملحوظة بتقول كام صورة من كام (`proof_image = partial`).
+const PROOF_SLOTS = 3;
+const PROOF_TILE_SIZE = 1000;
+const PROOF_SHRINK_WIDTH = 800;   // نسخة مصغّرة من CDN شوبيفاي بدل الأصل (الدمج مش محتاج أكتر)
+// PNG أبيض ١×١ — الـ `draw` بياخد مقاس الصورة الأساسية، فبنمدّه للقماش (fit: squeeze).
+const WHITE_PNG_B64 =
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4//8/AAX+Av4N70a4AAAAAElFTkSuQmCC';
+
+// rows = قطع الدورة الراجعة. بترجّع قايمة «مصادر»: نص (رابط صورة أصلية) أو `{ collage: [روابط] }`.
+function planProofSources(rows) {
+  const byUrl = new Map();   // نفس الصورة لأكتر من قطعة = مرة واحدة بأعلى سعر
+  (rows || []).forEach((r, i) => {
+    const url = r?.imageUrl;
+    if (!url) return;
+    const price = parseFloat(r.unitPrice) || 0;
+    const cur = byUrl.get(url);
+    if (cur) cur.price = Math.max(cur.price, price); else byUrl.set(url, { url, price, i });
+  });
+  const items = [...byUrl.values()].sort((a, b) => b.price - a.price || a.i - b.i);
+  const n = items.length;
+  if (n <= PROOF_SLOTS) return items.map((x) => x.url);
+  const base = Math.floor(n / PROOF_SLOTS), rem = n % PROOF_SLOTS;
+  const sources = [];
+  let at = 0;
+  for (let slot = 0; slot < PROOF_SLOTS; slot++) {
+    const size = base + (slot >= PROOF_SLOTS - rem ? 1 : 0);   // الخانات الصغيرة الأول = الأغلى
+    const group = items.slice(at, at + size).map((x) => x.url);
+    sources.push(group.length === 1 ? group[0] : { collage: group });
+    at += size;
+  }
+  return sources;
+}
+
+// خلايا الـ collage (مربعة). اتنين = عمود واحد فوق بعض · لحد ٤ = ٢ أعمدة · بعدها ٣ أعمدة.
+function proofTileCells(n, size = PROOF_TILE_SIZE) {
+  const cols = n <= 2 ? 1 : n <= 4 ? 2 : 3;
+  const rows = Math.ceil(n / cols);
+  const cell = Math.floor(size / Math.max(cols, rows));
+  const top0 = (size - rows * cell) / 2;
+  const cells = [];
+  for (let i = 0; i < n; i++) {
+    const r = Math.floor(i / cols), c = i % cols;
+    const inRow = r === rows - 1 ? n - r * cols : cols;
+    const left0 = (size - inRow * cell) / 2;
+    cells.push({ left: Math.round(left0 + c * cell), top: Math.round(top0 + r * cell), w: cell, h: cell });
+  }
+  return cells;
+}
+
+function shrinkShopifyImageUrl(raw) {
+  try {
+    const u = new URL(raw);
+    if (u.hostname === 'cdn.shopify.com' && !u.searchParams.has('width')) u.searchParams.set('width', String(PROOF_SHRINK_WIDTH));
+    return u.toString();
+  } catch { return raw; }
+}
+
+async function buildProofCollage(env, urls) {
+  if (!env?.IMAGES) throw new Error('دمج الصور مش شغّال — الـ binding IMAGES مش متفعّل على الـ Worker');
+  const cells = proofTileCells(urls.length);
+  const files = await Promise.all(urls.map(async (u) => {
+    const r = await fetch(shrinkShopifyImageUrl(u));
+    if (!r.ok) throw new Error(`تنزيل صورة المنتج من شوبيفاي فشل (HTTP ${r.status})`);
+    return r.arrayBuffer();
+  }));
+  const white = Uint8Array.from(atob(WHITE_PNG_B64), (ch) => ch.charCodeAt(0));
+  let chain = env.IMAGES.input(new Response(white).body)
+    .transform({ width: PROOF_TILE_SIZE, height: PROOF_TILE_SIZE, fit: 'squeeze' });
+  files.forEach((bytes, i) => {
+    const c = cells[i];
+    chain = chain.draw(
+      env.IMAGES.input(new Response(bytes).body).transform({ width: c.w, height: c.h, fit: 'pad', background: '#ffffff' }),
+      { left: c.left, top: c.top });
+  });
+  const out = await chain.output({ format: 'image/png' });
+  return { bytes: await out.response().arrayBuffer(), ctype: 'image/png' };
+}
+
 // ─── §BOSTA::returnProof (v2.25.0 · وسّعناه للاستبدال v2.26.0) ───
 // صورة الراجع بتترفع **قبل** الإنشاء وبتتبعت في `extraData.businessProofOfReturnedPackages`
 // — زي الداشبورد بالظبط على **Return وExchange الاتنين** (مقيس 24-10-2026). فشل صورة
 // واحدة مابيوقفش الباقي، وفشلهم كلهم = الشحنة بتتعمل من غير صورة بملحوظة (`imageNote`).
-async function uploadProofKeys(env, urls) {
+async function uploadProofKeys(env, sources) {
   const keys = [];
   let lastErr = null;
-  for (const u of urls) {
-    try { keys.push(await uploadReturnProofImage(env, u)); } catch (e) { lastErr = e; }
+  for (const src of sources) {
+    try {
+      if (typeof src === 'string') { keys.push(await uploadReturnProofImage(env, src)); continue; }
+      const c = await buildProofCollage(env, src.collage);
+      keys.push(await uploadProofBytes(env, c.bytes, c.ctype));
+    } catch (e) { lastErr = e; }
   }
   return { keys, lastErr };
 }
@@ -3249,10 +3349,23 @@ const withProofKeys = (payload, keys) => keys.length
   ? { ...payload, extraData: { ...(payload.extraData || {}),
       businessProofOfReturnedPackages: keys.map((imageUrl) => ({ imageUrl })) } }
   : payload;
-const proofNote = (keys, urls, lastErr) => keys.length ? null
-  : urls.length
-    ? `الشحنة اتعملت من غير صورة الراجع — رفع الصورة لبوسطة فشل (${lastErr?.message || '—'})`
-    : 'الشحنة اتعملت من غير صورة الراجع — مفيش صورة لقطع الدورة على شوبيفاي';
+const proofItemCount = (sources) => sources.reduce((n, s) => n + (typeof s === 'string' ? 1 : s.collage.length), 0);
+// الحالة اللي بتتسجّل في `extra.proof_image` والملحوظة (advisory — الصف أخضر):
+//   proof = كل صورة لوحدها · collage = فيه دمج · partial = بعض الخانات فشلت · none = ولا صورة
+function proofOutcome(keys, sources, lastErr) {
+  if (!keys.length) {
+    return { state: 'none', note: sources.length
+      ? `الشحنة اتعملت من غير صورة الراجع — رفع الصورة لبوسطة فشل (${lastErr?.message || '—'})`
+      : 'الشحنة اتعملت من غير صورة الراجع — مفيش صورة لقطع الدورة على شوبيفاي' };
+  }
+  if (keys.length < sources.length) {
+    return { state: 'partial', note: `اتبعتت ${keys.length} من ${sources.length} صور الراجع بس — رفع الباقي فشل (${lastErr?.message || '—'})` };
+  }
+  if (sources.some((s) => typeof s !== 'string')) {
+    return { state: 'collage', note: `${proofItemCount(sources)} قطع راجعة بصور مختلفة — اتبعتت ${sources.length} صور (حد بوسطة ٣): الأغلى سعرًا لوحدها والباقي مدموج في صورة واحدة` };
+  }
+  return { state: 'proof', note: null };
+}
 
 // ─── §BOSTA::createReturnDelivery (v2.25.0) ───
 // 🔴 CRP (type 25): من غير `allowToOpenPackage` (§BUILD::buildRePayload) — من غير الفلاج بوسطة
@@ -3263,13 +3376,15 @@ const proofNote = (keys, urls, lastErr) => keys.length ? null
 //    (قرار أحمد 24-10-2026) — بوسطة مابتطلبهاش من غير الفلاج.
 //    🛟 لو بوسطة رجّعت `2150` برضه (غيّرت السلوك): إعادة أخيرة بالاتنين
 //    (`deliveryImages` كمان) وعلامة `imageFallback` — الصورة وقتها هتظهر في المكانين.
-async function createReturnDelivery(env, payload, documented, imageUrls) {
-  const { keys, lastErr } = await uploadProofKeys(env, imageUrls);
+async function createReturnDelivery(env, payload, documented, imageUrls, proofSources) {
+  // `proofSources` = خطة الصور (نصوص + collage) من `planProofSources`؛ من غيرها كل رابط لوحده.
+  const sources = Array.isArray(proofSources) ? proofSources : imageUrls;
+  const { keys, lastErr } = await uploadProofKeys(env, sources);
   const body = withProofKeys(payload, keys);
-  const imageNote = proofNote(keys, imageUrls, lastErr);
+  const outcome = proofOutcome(keys, sources, lastErr);
 
   const res = await createDelivery(env, body, documented);
-  if (res.ok) return imageNote ? { ...res, imageNote } : res;
+  if (res.ok) return { ...res, ...(outcome.note ? { imageNote: outcome.note } : {}), proofState: outcome.state };
   if (res.errorCode !== '2150') return res;
 
   // 🛟 بوسطة طلبت `deliveryImages` رغم غياب الفلاج.
@@ -3302,17 +3417,18 @@ async function createReturnDelivery(env, payload, documented, imageUrls) {
 //    ومعاها proof = المكانين، كل واحدة في مكانها الصح.
 async function createDeliveryWithImages(env, token, order, payload, documented, cycleImages, proofImages) {
   if (payload.type === BOSTA_TYPE_BY_JOB[JOB_RETURN]) {
-    return createReturnDelivery(env, payload, documented, Array.isArray(cycleImages) ? cycleImages : []);
+    return createReturnDelivery(env, payload, documented, Array.isArray(cycleImages) ? cycleImages : [], proofImages);
   }
 
   let body = payload;
-  let imageNote = null;
+  let outcome = null;
   if (payload.type === BOSTA_TYPE_BY_JOB[JOB_EXCHANGE] && Array.isArray(proofImages)) {
     const { keys, lastErr } = await uploadProofKeys(env, proofImages);
     body = withProofKeys(payload, keys);
-    imageNote = proofNote(keys, proofImages, lastErr);
+    outcome = proofOutcome(keys, proofImages, lastErr);
   }
-  const tag = (r) => (imageNote && r.ok ? { ...r, imageNote } : r);
+  const tag = (r) => (outcome && r.ok
+    ? { ...r, ...(outcome.note ? { imageNote: outcome.note } : {}), proofState: outcome.state } : r);
 
   const res = await createDelivery(env, body, documented);
   if (res.ok || res.errorCode !== '2150') return tag(res);
@@ -3420,6 +3536,11 @@ function humanizeBostaError(res, job = null) {
   if (res.status === 403) {
     return `بوسطة رفضت النداء كله (403): ${res.message} — فيه حقل مش مسموح بتعديله. `
          + 'مفيش أي جزء من الطلب اتنفّذ.';
+  }
+  // 🔴 حد صور الراجع (٣) — الـ collage المفروض يمنعه؛ لو ظهر يبقى بوسطة غيّرت الحد أو الدمج اتخطّى.
+  if (res.status >= 500 && /businessProofOfReturnedPackages/.test(res.message || '') && /exceeds the allowed length/i.test(res.message || '')) {
+    return 'بوسطة رافضة: عدد صور المنتج الراجع أكتر من الحد المسموح (٣ صور) — مفيش شحنة اتعملت وإعادة الرفع آمنة. '
+         + 'الأداة المفروض تدمج الصور الزيادة تلقائيًا، فلو ده ظهر بلّغ عن الأوردر ده.';
   }
   if (res.status >= 500) {
     return `بوسطة ردّت بخطأ داخلي (HTTP ${res.status}): ${res.message} — `
@@ -3941,8 +4062,8 @@ function resolveCod(order) {
 //    على الأوردر كله، والقطع الراجعة `currentQuantity = 0`.
 //    استرجاع ← القطع الراجعة · استبدال ← القطع الخارجة (نفس مصدر `goodsValue`)
 //    وfallback للراجعة لو الخارجة مالهاش صور. ⛔ ومفيش رجوع لصور الأوردر العامة.
-const pickImageUrls = (rows) => [...new Set((rows || []).map((r) => r?.imageUrl).filter(Boolean))]
-  .slice(0, OPEN_PKG_MAX_IMAGES);
+const pickImageUrls = (rows) => [...new Set((rows || []).map((r) => r?.imageUrl).filter(Boolean))];
+// 🔴 v2.32.0: من غير سقف. صور الراجع بتتخطّط للإرسال في `planProofSources` (collage لو > ٣).
 function cycleImageUrls(returns, outgoing, jobType) {
   if (jobType === JOB_EXCHANGE) {
     const out = pickImageUrls(outgoing);
@@ -3973,8 +4094,9 @@ function buildPayloadParts(order, jobType) {
     returnItems: returns,
     // 🔴 صور الدورة نفسها — مش صور الأوردر كله (#57833). §BOSTA::openPackageImages
     imageUrls: cycleImageUrls(returns, outgoing, jobType),
-    // 🖼️ صور القطع **الراجعة** دايمًا (حتى في الاستبدال) — بتتبعت في businessProofOfReturnedPackages (v2.26.0)
-    proofImageUrls: pickImageUrls(returns),
+    // 🖼️ صور القطع **الراجعة** دايمًا (حتى في الاستبدال) — بتتبعت في businessProofOfReturnedPackages
+    //    (v2.26.0). v2.33.0: خطة مصادر (نص = صورة أصلية · `{collage}` = دمج) بحد بوسطة ٣.
+    proofSources: planProofSources(returns),
     returnCount: countItems(returns),
     returnDescription: describeItems(returns),
     outgoingCount: countItems(outgoing),
@@ -4248,14 +4370,14 @@ async function uploadOneRE(env, token, order, catalog, job, override) {
   let urefAttempt = 1;
   const createWithRef = async (m, doc) => {
     let pl = buildRePayload(order, planUsed, m, job.jobType, parts2);
-    let r = await createDeliveryWithImages(env, token, order, pl, doc, parts2.imageUrls, parts2.proofImageUrls);
+    let r = await createDeliveryWithImages(env, token, order, pl, doc, parts2.imageUrls, parts2.proofSources);
     while (!r.ok && String(r.errorCode) === '11000'
            && hasPriorS2Upload(order, job) && urefAttempt < MAX_REOPEN_SUFFIX) {
       urefAttempt += 1;
       parts2.uref = nextReopenedUref(baseUref, urefAttempt);
       row.uref = parts2.uref;
       pl = buildRePayload(order, planUsed, m, job.jobType, parts2);
-      r = await createDeliveryWithImages(env, token, order, pl, doc, parts2.imageUrls, parts2.proofImageUrls);
+      r = await createDeliveryWithImages(env, token, order, pl, doc, parts2.imageUrls, parts2.proofSources);
     }
     return r;
   };
@@ -4318,7 +4440,7 @@ async function uploadOneRE(env, token, order, catalog, job, override) {
   // 🖼️ صورة الراجع (CRP v2.25.0 · الاستبدال v2.26.0) — ملحوظة على عملية تمّت، مش نقص: الشحنة
   //    موجودة كاملة. `proofImage` بيتكتب في D1 (`extra.proof_image`) عشان نقيس كام شحنة راحت
   //    بدون صورة راجع وكام احتاجت الاحتياطي (`both` في الاسترجاع بس).
-  row.proofImage = res.imageFallback ? 'both' : res.imageNote ? 'none' : 'proof';
+  row.proofImage = res.imageFallback ? 'both' : (res.proofState || (res.imageNote ? 'none' : 'proof'));
   if (res.imageNote) row.advisories.push(res.imageNote);
   if (res.imageFallback) {
     row.advisories.push('بوسطة طلبت صورة في deliveryImages كمان — الصورة ظاهرة تحت New shipment details وReturned shipment details');
@@ -4917,6 +5039,11 @@ export default {
                 + `تاب السجل بيقرا الاتنين (MERGE-BRIEF §٥ اختيار «أ»، مؤقت)`,
         });
 
+        checks.push({
+          ok: !!env.IMAGES, label: 'Images binding (دمج صور الراجع)',
+          detail: env.IMAGES ? 'مفعّل'
+            : 'ناقص — [images] binding = "IMAGES" في wrangler.toml؛ من غيره أوردر الراجع اللي فيه +٣ صور بيتبعت بصور ناقصة',
+        });
         checks.push({ ok: true, label: 'الـ Origin', detail: request.headers.get('Origin') || '—' });
         checks.push({ ok: true, label: 'نسخة الـ Worker', detail: WORKER_VERSION });
 

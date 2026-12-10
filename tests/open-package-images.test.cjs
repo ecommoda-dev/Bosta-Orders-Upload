@@ -14,7 +14,7 @@ let pass = 0, fail = 0;
 const ok = (l, c, x) => { if (c) { pass++; console.log(`  ✅ ${l}`); } else { fail++; console.log(`  ❌ ${l}  →  ${JSON.stringify(x)}`); } };
 const reply = (status, body) => ({ ok: status >= 200 && status < 300, status, text: async () => JSON.stringify(body), json: async () => body,
   headers: { get: () => 'image/png' }, arrayBuffer: async () => new ArrayBuffer(8) });
-const load = (f) => new Function('fetch', 'caches', src + '\nreturn { uploadOneRE, ensureNormalized, getJob, createDeliveryWithImages };')(f, { default: { match: async () => null, put: async () => {} } });
+const load = (f) => new Function('fetch', 'caches', src + '\nreturn { uploadOneRE, ensureNormalized, getJob, createDeliveryWithImages, cycleImageUrls, buildPayloadParts, fetchProductImageUrls, planProofSources, proofTileCells, humanizeBostaError };')(f, { default: { match: async () => null, put: async () => {} } });
 
 const D = (id, name, nameAr) => ({ id, name, nameAr, zone: 'Z', zoneAr: '', dropOff: true });
 const catalog = { cities: [{ cityId: 'FceDyHXwpSYYF9zGW', cityName: 'Cairo', cityAr: 'القاهرة', districts: [D('c1', 'Nasr City', 'مدينة نصر')] }] };
@@ -205,6 +205,93 @@ const posts = (log) => log.filter(c => c.u.includes('/deliveries') && !c.u.inclu
     ok('صورة الخارج اتبعتت (deliveryImages)', JSON.parse(p[p.length - 1].body).deliveryImages?.[0]?.images?.length === 1);
     ok('ملحوظة advisory فيها السبب', (row.advisories || []).some(a => /من غير صورة الراجع/.test(a) && /boom/.test(a)), row.advisories);
     ok('proofImage = none', row.proofImage === 'none'); }
+
+  // ─── v2.32.0 (قرار أحمد 10-12-2026): مفيش سقف على صور الطرد الخارج ───
+  console.log('\n⑬ صور الخارج من غير سقف (استبدال + شحن عادي)');
+  { const api = load(async () => reply(200, {}));
+    const rows = (n, p) => Array.from({ length: n }, (_, i) => ({ label: 'S' + i, qty: 1, unitPrice: 100, imageUrl: `https://cdn.shopify.com/${p}${i}.png` }));
+    const exOut = api.cycleImageUrls(rows(2, 'r'), rows(8, 'o'), 'exchange');
+    ok('استبدال: ٨ صور خارجة كلها بتتبعت (مش ٥)', exOut.length === 8, exOut.length);
+    const exFallback = api.cycleImageUrls(rows(7, 'r'), [], 'exchange');
+    ok('استبدال: الخارجة من غير صور ← fallback للراجعة من غير سقف (٧)', exFallback.length === 7, exFallback.length);
+    ok('استرجاع: قايمة الروابط من غير قص (٩) — التخطيط للإرسال في planProofSources', api.cycleImageUrls(rows(9, 'r'), [], 'return').length === 9);
+    const parts = api.buildPayloadParts({ currentCycle: { returnLineItems: { edges: [] } }, outgoingItems: [] }, 'exchange');
+    ok('buildPayloadParts شغّال (حارس إن الاستعلام ما اتكسرش)', Array.isArray(parts.proofSources));
+    const mkShop = (n) => async (url, o = {}) => reply(200, { data: { node: { lineItems: { nodes: Array.from({ length: n }, (_, i) => ({ currentQuantity: 1, image: { url: 'https://cdn.shopify.com/s' + i + '.png' } })) } } } });
+    const s1 = await load(mkShop(9)).fetchProductImageUrls({ SHOP_DOMAIN: 's.myshopify.com' }, 'tok', 'gid://shopify/Order/1');
+    ok('شحن عادي: ٩ صور كلها (مش ٥)', s1.length === 9, s1.length); }
+
+  // ─── v2.33.0: collage لصور الراجع (حد بوسطة ٣) ───
+  const fakeImages = () => { const rec = { inputs: 0, draws: [], outputs: 0, transforms: [] };
+    const chain = () => ({ transform(o) { rec.transforms.push(o); return chain(); }, draw(c, pos) { rec.draws.push(pos); return chain(); },
+      async output() { rec.outputs++; return { response: () => new Response(new Uint8Array([137, 80, 78, 71])) }; } });
+    return { rec, IMAGES: { input() { rec.inputs++; return chain(); } } }; };
+  const row = (sku, img, price) => ({ label: sku, qty: 1, unitPrice: price, imageUrl: img });
+  const urls = (r) => r.map((x) => typeof x === 'string' ? x : x.collage);
+
+  console.log('\n⑭ التخطيط: ≤٣ من غير تغيير · أكتر = توزيع متساوي والأغلى لوحده');
+  { const api = load(async () => reply(200, {}));
+    const R = (n, price = () => 100) => Array.from({ length: n }, (_, i) => row('S' + i, `https://cdn.shopify.com/i${i}.png`, price(i)));
+    ok('٣ صور ← ٣ نصوص (مفيش collage)', api.planProofSources(R(3)).every((x) => typeof x === 'string') && api.planProofSources(R(3)).length === 3);
+    for (const [n, shape] of [[4, '1+1+2'], [5, '1+2+2'], [6, '2+2+2'], [7, '2+2+3'], [9, '3+3+3']]) {
+      const sizes = api.planProofSources(R(n)).map((x) => typeof x === 'string' ? 1 : x.collage.length).join('+');
+      ok(`${n} صور ← ${shape} (٣ خانات بالظبط)`, sizes === shape, sizes); }
+    const p4 = api.planProofSources(R(4, (i) => [1750, 2200, 1750, 1750][i]));
+    ok('الأغلى (٢٢٠٠) لوحده في الخانة الأولى', p4[0] === 'https://cdn.shopify.com/i1.png', p4);
+    ok('الباقيين مدموجين بترتيب ثابت (أول ظهور عند التعادل)', JSON.stringify(p4[2]) === JSON.stringify({ collage: ['https://cdn.shopify.com/i2.png', 'https://cdn.shopify.com/i3.png'] }), p4);
+    const dup = [row('A', 'https://cdn.shopify.com/x.png', 100), row('B', 'https://cdn.shopify.com/x.png', 900), row('C', 'https://cdn.shopify.com/y.png', 500)];
+    ok('نفس الصورة لقطعتين = مرة واحدة بأعلى سعر', JSON.stringify(api.planProofSources(dup)) === JSON.stringify(['https://cdn.shopify.com/x.png', 'https://cdn.shopify.com/y.png']), api.planProofSources(dup));
+    ok('قطع من غير صور ما بتتحسبش', api.planProofSources([row('A', null, 1), row('B', 'https://cdn.shopify.com/y.png', 1)]).length === 1);
+    const pos = (n) => JSON.stringify(api.proofTileCells(n).map((c) => [c.left, c.top, c.w]));
+    ok('اتنين = فوق بعض (عمود واحد، متوسّط)', pos(2) === '[[250,0,500],[250,500,500]]', pos(2));
+    ok('تلاتة = ٢ أعمدة والأخير متوسّط', pos(3) === '[[0,0,500],[500,0,500],[250,500,500]]', pos(3));
+    ok('أربعة = ٢×٢', pos(4) === '[[0,0,500],[500,0,500],[0,500,500],[500,500,500]]', pos(4));
+    ok('ستة = ٣×٢ متوسّطة رأسيًا', api.proofTileCells(6).every((c) => c.w === 333) && api.proofTileCells(6)[0].top === 167); }
+
+  console.log('\n⑮ رفع استرجاع بـ٤ صور مختلفة (#69718): شحنة واحدة بـ٣ صور (collage) من غير 500');
+  { const { f, log } = mk(); const api = load(f); api.ensureNormalized(catalog);
+    const fi = fakeImages();
+    const o = order(['https://cdn.shopify.com/p1.png', 'https://cdn.shopify.com/p2.png', 'https://cdn.shopify.com/p3.png', 'https://cdn.shopify.com/p4.png']);
+    const rowR = await api.uploadOneRE({ ...env, IMAGES: fi.IMAGES }, 'tok', o, catalog, JOB, null);
+    const p = posts(log); const b = JSON.parse(p[0].body);
+    ok('نجح', rowR.status === 'success' && rowR.trackingNumber === '777', rowR);
+    ok('طلب إنشاء واحد بس', p.length === 1, p.length);
+    ok('٣ صور بالظبط في businessProofOfReturnedPackages', b.extraData?.businessProofOfReturnedPackages?.length === 3, b.extraData);
+    ok('الـ collage اتبنى مرة واحدة: قماش + خليتين، وخليتين draw فوق بعض', fi.rec.inputs === 3 && fi.rec.draws.length === 2 && fi.rec.outputs === 1 && fi.rec.draws[0].left === 250 && fi.rec.draws[1].top === 500, fi.rec);
+    ok('قماش ١٠٠٠×١٠٠٠', fi.rec.transforms[0].width === 1000 && fi.rec.transforms[0].height === 1000, fi.rec.transforms[0]);
+    ok('نزّل نسخة مصغّرة (width=800) للقطعتين المدموجتين بس', log.filter((c) => /width=800/.test(c.u)).length === 2, log.map((c) => c.u).filter((u) => u.includes('cdn.shopify')));
+    ok('proofImage = collage', rowR.proofImage === 'collage', rowR.proofImage);
+    ok('ملحوظة advisory (الصف أخضر) مش warning', (rowR.advisories || []).some((a) => /٤ قطع|4 قطع/.test(a) && /مدموج/.test(a)) && !(rowR.warnings || []).length, { adv: rowR.advisories, w: rowR.warnings });
+    ok('allowToOpenPackage مش متبعتة (CRP)', b.allowToOpenPackage === undefined); }
+
+  console.log('\n⑯ الـ binding غايب: الخانات المنفردة بتتبعت والـ collage بيفشل بملحوظة (من غير قص لـ٣ — مؤجَّل)');
+  { const { f, log } = mk(); const api = load(f); api.ensureNormalized(catalog);
+    const o = order(['https://cdn.shopify.com/p1.png', 'https://cdn.shopify.com/p2.png', 'https://cdn.shopify.com/p3.png', 'https://cdn.shopify.com/p4.png']);
+    const rowR = await api.uploadOneRE(env, 'tok', o, catalog, JOB, null);
+    const p = posts(log); const b = JSON.parse(p[0].body);
+    ok('الشحنة اتعملت (success)', rowR.status === 'success', rowR);
+    ok('خانتين منفردتين بس اتبعتوا', b.extraData?.businessProofOfReturnedPackages?.length === 2, b.extraData);
+    ok('proofImage = partial + ملحوظة بتسمّي السبب (IMAGES)', rowR.proofImage === 'partial' && (rowR.advisories || []).some((a) => /2 من 3/.test(a) && /IMAGES/.test(a)), { pi: rowR.proofImage, adv: rowR.advisories }); }
+
+  console.log('\n⑰ الاستبدال بـ٥ صور راجعة: proof بـ٣ (collage) + الخارج على 2150 زي ما هو');
+  { const { f, log } = mk(); const api = load(f); api.ensureNormalized(catalog);
+    const fi = fakeImages();
+    const o = order(['p1', 'p2', 'p3', 'p4', 'p5'].map((n) => `https://cdn.shopify.com/${n}.png`));
+    o.outgoingItems = [{ label: 'SKU-B', qty: 1, unitPrice: 2400, imageUrl: 'https://cdn.shopify.com/out1.png' }];
+    const rowX = await api.uploadOneRE({ ...env, IMAGES: fi.IMAGES }, 'tok', o, catalog, api.getJob('exchange'), null);
+    const p = posts(log); const b1 = JSON.parse(p[0].body);
+    ok('نجح', rowX.status === 'success', rowX);
+    ok('٣ صور راجع (١+٢+٢) في الطلب الأول', b1.extraData?.businessProofOfReturnedPackages?.length === 3, b1.extraData);
+    ok('الفلاج true ولسه 2150 ← deliveryImages بصورة الخارج', JSON.parse(p[p.length - 1].body).deliveryImages?.[0]?.images?.length === 1 && b1.allowToOpenPackage === true);
+    ok('اتبنى collageين', fi.rec.outputs === 2, fi.rec.outputs);
+    ok('proofImage = collage', rowX.proofImage === 'collage', rowX.proofImage); }
+
+  console.log('\n⑱ رسالة 500 على حد صور الراجع (بدل «شكل العنوان غلط»)');
+  { const api = load(async () => reply(200, {}));
+    const msg = api.humanizeBostaError({ status: 500, errorCode: null, message: 'Delivery validation failed: extraData.businessProofOfReturnedPackages: exceeds the allowed length' }, JOB);
+    ok('بتقول عدد الصور والشحنة ما اتعملتش', /٣ صور/.test(msg) && /مفيش شحنة اتعملت/.test(msg) && !/شكل العنوان غلط/.test(msg), msg);
+    const other = api.humanizeBostaError({ status: 500, errorCode: null, message: 'boom' }, JOB);
+    ok('أي 500 تاني زي ما كان', /شكل العنوان غلط/.test(other), other); }
 
   console.log(`\n${pass} عدّى · ${fail} فشل`);
   process.exit(fail ? 1 : 0);
