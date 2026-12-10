@@ -179,7 +179,7 @@ const TOOL_NAME      = 'bosta_orders_upload';    // s1 — الشحن العاد
 const TOOL_NAME_RE   = 'bosta_exchange_export';  // الاسترجاع/الاستبدال — القيمة التاريخية، ٥٦٦ صف من 05-05-2026
 // تاب السجل بيقرا الاتنين — من غير ده الدمج بيقطع تاريخ الموظف نُصّين.
 const LOG_TOOLS      = [TOOL_NAME, TOOL_NAME_RE];
-const WORKER_VERSION = '2.33.0';
+const WORKER_VERSION = '2.34.0';
 const API_VERSION    = '2026-01';
 
 // ─── §CONSTANTS::jobs ───
@@ -1734,7 +1734,7 @@ function buildReDetailsQuery() {
                       quantity
                       ... on ReturnLineItem {
                         fulfillmentLineItem {
-                          lineItem { sku name originalUnitPriceSet { shopMoney { amount } } image { url } }
+                          lineItem { sku name variantTitle originalUnitPriceSet { shopMoney { amount } } image { url } }
                         }
                       }
                     }
@@ -3250,10 +3250,12 @@ async function uploadProofBytes(env, bytes, ctype) {
 //    (`fit: pad` على أبيض) ← PNG. المنتجات **فوق بعض** لما اتنين (طلب أحمد)، وشبكة ٢ أعمدة
 //    لحد ٤ و٣ أعمدة بعدها، والصف الأخير متوسّط. اتجرّب على Worker تجريبي بصور #69718 الحقيقية
 //    (٢٤٠KB · ٦٥٠ms). ⚠️ شحنة حقيقية بالـ collage لسه ما اتعملتش — أول أوردر بعد النشر هو الاختبار.
-//    ⛔ مفيش قص احتياطي لـ٣ (قرار أحمد — مؤجَّل): لو الـ binding غايب أو الدمج فشل، الخانات اللي
-//    اتبنت بس بتتبعت والملحوظة بتقول كام صورة من كام (`proof_image = partial`).
+//    ⛔ مفيش قص احتياطي لـ٣ (قرار أحمد — مؤجَّل). 🔴 v2.34.0: لو الـ binding غايب أو الدمج/رفعه
+//    فشل = الصف بيتوقف **قبل** إنشاء الشحنة (`proofBlockedResult`)، مش «اتبعتت ٢ من ٣» زي v2.33.0.
 const PROOF_SLOTS = 3;
 const PROOF_TILE_SIZE = 1000;
+// خط `.text()` (Roboto Bold لاتيني) — اتجرّب على Worker التجربة 10-12-2026.
+const PROOF_FONT_URL = 'https://fonts.gstatic.com/s/roboto/v30/KFOlCnqEu92Fr1MmWUlfBBc4.woff2';
 const PROOF_SHRINK_WIDTH = 800;   // نسخة مصغّرة من CDN شوبيفاي بدل الأصل (الدمج مش محتاج أكتر)
 // PNG أبيض ١×١ — الـ `draw` بياخد مقاس الصورة الأساسية، فبنمدّه للقماش (fit: squeeze).
 const WHITE_PNG_B64 =
@@ -3267,11 +3269,17 @@ function planProofSources(rows) {
     if (!url) return;
     const price = parseFloat(r.unitPrice) || 0;
     const cur = byUrl.get(url);
-    if (cur) cur.price = Math.max(cur.price, price); else byUrl.set(url, { url, price, i });
+    if (cur) { cur.price = Math.max(cur.price, price); if (r.size && !cur.sizes.includes(r.size)) cur.sizes.push(r.size); }
+    else byUrl.set(url, { url, price, i, sizes: r.size ? [r.size] : [] });
   });
   const items = [...byUrl.values()].sort((a, b) => b.price - a.price || a.i - b.i);
   const n = items.length;
-  if (n <= PROOF_SLOTS) return items.map((x) => x.url);
+  // 🏷️ قرار أحمد 10-12-2026: المقاس بيتكتب على الصور لما فيه **أكتر من صورة** (٢ فأكتر) —
+  //    مصدره صفوف الدورة. `sources.labels` = { رابط الصورة ← «Size: 43» }. صورة واحدة = من غير كتابة.
+  const labels = {};
+  if (n >= 2) for (const x of items) if (x.sizes.length) labels[x.url] = `Size: ${x.sizes.join(', ')}`;
+  const done = (arr) => { arr.labels = labels; return arr; };
+  if (n <= PROOF_SLOTS) return done(items.map((x) => x.url));
   const base = Math.floor(n / PROOF_SLOTS), rem = n % PROOF_SLOTS;
   const sources = [];
   let at = 0;
@@ -3281,7 +3289,7 @@ function planProofSources(rows) {
     sources.push(group.length === 1 ? group[0] : { collage: group });
     at += size;
   }
-  return sources;
+  return done(sources);
 }
 
 // خلايا الـ collage (مربعة). اتنين = عمود واحد فوق بعض · لحد ٤ = ٢ أعمدة · بعدها ٣ أعمدة.
@@ -3308,7 +3316,10 @@ function shrinkShopifyImageUrl(raw) {
   } catch { return raw; }
 }
 
-async function buildProofCollage(env, urls) {
+// labels (اختياري، بنفس ترتيب urls): نص بيتكتب في ركن الخلية السفلي. 🔴 النصوص في **مرحلة
+// تانية منفصلة** على الصورة الجاهزة — رسم الصور والنص في سلسلة واحدة باظ الـ collage على Worker
+// التجربة (حذاء متقصوص ونص ضخم)، والمرحلتين منفصلين اتجرّبوا سليمين.
+async function buildProofCollage(env, urls, labels = []) {
   if (!env?.IMAGES) throw new Error('دمج الصور مش شغّال — الـ binding IMAGES مش متفعّل على الـ Worker');
   const cells = proofTileCells(urls.length);
   const files = await Promise.all(urls.map(async (u) => {
@@ -3325,7 +3336,17 @@ async function buildProofCollage(env, urls) {
       env.IMAGES.input(new Response(bytes).body).transform({ width: c.w, height: c.h, fit: 'pad', background: '#ffffff' }),
       { left: c.left, top: c.top });
   });
-  const out = await chain.output({ format: 'image/png' });
+  const base = await (await chain.output({ format: 'image/png' })).response().arrayBuffer();
+  const items = cells.map((c, i) => ({ c, label: String(labels[i] || '').trim().slice(0, 24) })).filter((x) => x.label);
+  if (!items.length) return { bytes: base, ctype: 'image/png' };
+  let t = env.IMAGES.input(new Response(base).body);
+  for (const { c, label } of items) {
+    const size = Math.max(24, Math.min(56, Math.round(c.w * 0.06)));
+    t = t.draw(
+      env.IMAGES.text(label, { font: { url: PROOF_FONT_URL }, color: '#111827', size }),
+      { left: c.left + Math.round(c.w * 0.05), bottom: PROOF_TILE_SIZE - (c.top + c.h) + Math.round(c.h * 0.04) });
+  }
+  const out = await t.output({ format: 'image/png' });
   return { bytes: await out.response().arrayBuffer(), ctype: 'image/png' };
 }
 
@@ -3333,17 +3354,36 @@ async function buildProofCollage(env, urls) {
 // صورة الراجع بتترفع **قبل** الإنشاء وبتتبعت في `extraData.businessProofOfReturnedPackages`
 // — زي الداشبورد بالظبط على **Return وExchange الاتنين** (مقيس 24-10-2026). فشل صورة
 // واحدة مابيوقفش الباقي، وفشلهم كلهم = الشحنة بتتعمل من غير صورة بملحوظة (`imageNote`).
+//    🔴 v2.34.0 (قرار أحمد 10-12-2026): لو الخطة فيها **collage** وأي صورة منها فشلت (الـ binding
+//    غايب · الدمج · الرفع) = `blocked` — الصف بيتوقف **قبل** إنشاء الشحنة (مفيش فلوس بتتصرف
+//    وإعادة المحاولة آمنة). كتابة المقاس بس لو فشلت على صورة منفردة = الصورة الأصلية بدون كلمة
+//    + ملحوظة (`captionErr`) — مش وقف.
 async function uploadProofKeys(env, sources) {
   const keys = [];
-  let lastErr = null;
+  const labels = sources.labels || {};
+  const hasCollage = sources.some((s) => typeof s !== 'string');
+  let lastErr = null, captionErr = null;
   for (const src of sources) {
     try {
-      if (typeof src === 'string') { keys.push(await uploadReturnProofImage(env, src)); continue; }
-      const c = await buildProofCollage(env, src.collage);
+      if (typeof src === 'string') {
+        if (labels[src]) {
+          try {
+            const c = await buildProofCollage(env, [src], [labels[src]]);
+            keys.push(await uploadProofBytes(env, c.bytes, c.ctype));
+            continue;
+          } catch (e) { captionErr = e; if (hasCollage) throw e; }
+        }
+        keys.push(await uploadReturnProofImage(env, src));
+        continue;
+      }
+      const c = await buildProofCollage(env, src.collage, src.collage.map((u) => labels[u] || ''));
       keys.push(await uploadProofBytes(env, c.bytes, c.ctype));
-    } catch (e) { lastErr = e; }
+    } catch (e) {
+      lastErr = e;
+      if (hasCollage) return { keys, lastErr, captionErr, blocked: true };
+    }
   }
-  return { keys, lastErr };
+  return { keys, lastErr, captionErr, blocked: false };
 }
 const withProofKeys = (payload, keys) => keys.length
   ? { ...payload, extraData: { ...(payload.extraData || {}),
@@ -3352,19 +3392,25 @@ const withProofKeys = (payload, keys) => keys.length
 const proofItemCount = (sources) => sources.reduce((n, s) => n + (typeof s === 'string' ? 1 : s.collage.length), 0);
 // الحالة اللي بتتسجّل في `extra.proof_image` والملحوظة (advisory — الصف أخضر):
 //   proof = كل صورة لوحدها · collage = فيه دمج · partial = بعض الخانات فشلت · none = ولا صورة
-function proofOutcome(keys, sources, lastErr) {
+const proofBlockedResult = (lastErr) => ({
+  ok: false, status: 0, errorCode: null, proofBlocked: true,
+  message: `الشحنة ما اتعملتش — دمج/رفع صور الراجع فشل (${lastErr?.message || '—'}). `
+    + 'مفيش شحنة اتعملت ومفيش فلوس اتصرفت وإعادة الرفع آمنة بعد حل المشكلة. لو المشكلة فضلت بلّغ عن الأوردر ده.',
+});
+function proofOutcome(keys, sources, lastErr, captionErr = null) {
+  const capNote = captionErr ? ` — والمقاس ما اتكتبش على الصورة (${captionErr.message || '—'})` : '';
   if (!keys.length) {
     return { state: 'none', note: sources.length
       ? `الشحنة اتعملت من غير صورة الراجع — رفع الصورة لبوسطة فشل (${lastErr?.message || '—'})`
       : 'الشحنة اتعملت من غير صورة الراجع — مفيش صورة لقطع الدورة على شوبيفاي' };
   }
   if (keys.length < sources.length) {
-    return { state: 'partial', note: `اتبعتت ${keys.length} من ${sources.length} صور الراجع بس — رفع الباقي فشل (${lastErr?.message || '—'})` };
+    return { state: 'partial', note: `اتبعتت ${keys.length} من ${sources.length} صور الراجع بس — رفع الباقي فشل (${lastErr?.message || '—'})${capNote}` };
   }
   if (sources.some((s) => typeof s !== 'string')) {
-    return { state: 'collage', note: `${proofItemCount(sources)} قطع راجعة بصور مختلفة — اتبعتت ${sources.length} صور (حد بوسطة ٣): الأغلى سعرًا لوحدها والباقي مدموج في صورة واحدة` };
+    return { state: 'collage', note: `${proofItemCount(sources)} قطع راجعة بصور مختلفة — اتبعتت ${sources.length} صور (حد بوسطة ٣): الأغلى سعرًا لوحدها والباقي مدموج في صورة واحدة${capNote}` };
   }
-  return { state: 'proof', note: null };
+  return { state: 'proof', note: captionErr ? `المقاس ما اتكتبش على صور الراجع (${captionErr.message || '—'}) — اتبعتت الصور الأصلية` : null };
 }
 
 // ─── §BOSTA::createReturnDelivery (v2.25.0) ───
@@ -3379,9 +3425,10 @@ function proofOutcome(keys, sources, lastErr) {
 async function createReturnDelivery(env, payload, documented, imageUrls, proofSources) {
   // `proofSources` = خطة الصور (نصوص + collage) من `planProofSources`؛ من غيرها كل رابط لوحده.
   const sources = Array.isArray(proofSources) ? proofSources : imageUrls;
-  const { keys, lastErr } = await uploadProofKeys(env, sources);
+  const { keys, lastErr, captionErr, blocked } = await uploadProofKeys(env, sources);
+  if (blocked) return proofBlockedResult(lastErr);   // 🛑 قبل أي نداء إنشاء
   const body = withProofKeys(payload, keys);
-  const outcome = proofOutcome(keys, sources, lastErr);
+  const outcome = proofOutcome(keys, sources, lastErr, captionErr);
 
   const res = await createDelivery(env, body, documented);
   if (res.ok) return { ...res, ...(outcome.note ? { imageNote: outcome.note } : {}), proofState: outcome.state };
@@ -3423,9 +3470,10 @@ async function createDeliveryWithImages(env, token, order, payload, documented, 
   let body = payload;
   let outcome = null;
   if (payload.type === BOSTA_TYPE_BY_JOB[JOB_EXCHANGE] && Array.isArray(proofImages)) {
-    const { keys, lastErr } = await uploadProofKeys(env, proofImages);
+    const { keys, lastErr, captionErr, blocked } = await uploadProofKeys(env, proofImages);
+    if (blocked) return proofBlockedResult(lastErr);   // 🛑 قبل أي نداء إنشاء
     body = withProofKeys(payload, keys);
-    outcome = proofOutcome(keys, proofImages, lastErr);
+    outcome = proofOutcome(keys, proofImages, lastErr, captionErr);
   }
   const tag = (r) => (outcome && r.ok
     ? { ...r, ...(outcome.note ? { imageNote: outcome.note } : {}), proofState: outcome.state } : r);
@@ -3502,6 +3550,7 @@ async function terminateDelivery(env, trackingNumber) {
 //    ليها شحنة شغّالة» **والحل مختلف** (زرار الإلغاء بيحرّر المرجع). و`3008`
 //    مالوش معنى أصلًا في s1 (مفيش استرداد هناك).
 function humanizeBostaError(res, job = null) {
+  if (res.proofBlocked) return res.message;   // 🛑 v2.34.0: الصف اتوقف قبل الإنشاء (فشل collage)
   const code = res.errorCode;
   const isRE = !!job?.isRE;
   if (code === '11000') {
@@ -3949,6 +3998,18 @@ async function runBatch(items, worker, concurrency) {
 // `returns[]` ومش قادرة تعيد تجميعها بطريقة ما قبل v5.2.0 (Rule 15 ②).
 // بيغذّي `returnSpecs` في **النوعين** — مقيس حيًا: بوسطة بتخزّن الطرد الراجع
 // تحت `returnSpecs` في 25 و30 على السواء.
+// 🏷️ المقاس اللي بيتكتب على صور الراجع (v2.34.0): آخر جزء من `variantTitle` («Navy / 42» ← 42)،
+//    وfallback لآخر جزء بعد « - » في `name`. لاتيني بسيط بس (الخط المستخدم في `.text()` مالوش
+//    حروف عربي) — غير كده `null` والصورة بتتبعت من غير كلمة.
+function itemSize(li) {
+  const vt = cleanText(li?.variantTitle);
+  let v = vt && vt.toLowerCase() !== 'default title' ? vt : null;
+  if (!v) { const m = String(cleanText(li?.name) || '').match(/ - ([^-]+)$/); v = m ? m[1] : null; }
+  if (!v) return null;
+  const size = v.split('/').pop().trim();
+  return /^[\x20-\x7E]{1,12}$/.test(size) ? size : null;
+}
+
 function resolveReturnItems(cycle) {
   return (cycle?.returnLineItems?.edges || [])
     .map((edge) => {
@@ -3957,6 +4018,7 @@ function resolveReturnItems(cycle) {
       if (!li) return null;
       return {
         label: cleanText(li.sku) || cleanText(li.name) || null,
+        size: itemSize(li),
         qty,
         unitPrice: parseFloat(li.originalUnitPriceSet?.shopMoney?.amount || 0) || 0,
         imageUrl: cleanText(li.image?.url) || null,

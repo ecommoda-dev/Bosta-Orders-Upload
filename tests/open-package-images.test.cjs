@@ -14,16 +14,16 @@ let pass = 0, fail = 0;
 const ok = (l, c, x) => { if (c) { pass++; console.log(`  ✅ ${l}`); } else { fail++; console.log(`  ❌ ${l}  →  ${JSON.stringify(x)}`); } };
 const reply = (status, body) => ({ ok: status >= 200 && status < 300, status, text: async () => JSON.stringify(body), json: async () => body,
   headers: { get: () => 'image/png' }, arrayBuffer: async () => new ArrayBuffer(8) });
-const load = (f) => new Function('fetch', 'caches', src + '\nreturn { uploadOneRE, ensureNormalized, getJob, createDeliveryWithImages, cycleImageUrls, buildPayloadParts, fetchProductImageUrls, planProofSources, proofTileCells, humanizeBostaError };')(f, { default: { match: async () => null, put: async () => {} } });
+const load = (f) => new Function('fetch', 'caches', src + '\nreturn { itemSize, uploadOneRE, ensureNormalized, getJob, createDeliveryWithImages, cycleImageUrls, buildPayloadParts, fetchProductImageUrls, planProofSources, proofTileCells, humanizeBostaError };')(f, { default: { match: async () => null, put: async () => {} } });
 
 const D = (id, name, nameAr) => ({ id, name, nameAr, zone: 'Z', zoneAr: '', dropOff: true });
 const catalog = { cities: [{ cityId: 'FceDyHXwpSYYF9zGW', cityName: 'Cairo', cityAr: 'القاهرة', districts: [D('c1', 'Nasr City', 'مدينة نصر')] }] };
-const li = (sku, img) => ({ node: { quantity: 1, fulfillmentLineItem: { lineItem: { sku, name: sku, originalUnitPriceSet: { shopMoney: { amount: '1650' } }, image: img ? { url: img } : null } } } });
+const li = (sku, img, variantTitle) => ({ node: { quantity: 1, fulfillmentLineItem: { lineItem: { sku, name: sku, variantTitle, originalUnitPriceSet: { shopMoney: { amount: '1650' } }, image: img ? { url: img } : null } } } });
 // 🔴 صور الدورة بتيجي من returnLineItems نفسها — مش من قطع الأوردر (#57833)
-const order = (imgs = ['https://cdn.shopify.com/p.png', 'https://cdn.shopify.com/p2.png']) => ({ id: 'gid://shopify/Order/1', name: '#53517', note: null,
+const order = (imgs = ['https://cdn.shopify.com/p.png', 'https://cdn.shopify.com/p2.png'], sizes = []) => ({ id: 'gid://shopify/Order/1', name: '#53517', note: null,
   shippingAddress: { name: 'Ahmed Ali', firstName: 'Ahmed', lastName: 'Ali', phone: '01019191915', address1: 'مدينة نصر شارع النحاس', city: 'مدينة نصر', province: 'Cairo', provinceCode: 'C' },
   customer: { phone: '01019191915' }, totalOutstandingSet: { shopMoney: { amount: '-1650' } }, outgoingItems: [],
-  currentCycle: { name: '#53517-R1', returnLineItems: { edges: imgs.map((u, i) => li('A' + i, u)) } } });
+  currentCycle: { name: '#53517-R1', returnLineItems: { edges: imgs.map((u, i) => li('A' + i, u, sizes[i])) } } });
 const env = { BOSTA_API_KEY: 'k', SHOP_DOMAIN: 's.myshopify.com' };
 const JOB = load(async () => reply(200, {})).getJob('return');
 
@@ -225,7 +225,7 @@ const posts = (log) => log.filter(c => c.u.includes('/deliveries') && !c.u.inclu
   const fakeImages = () => { const rec = { inputs: 0, draws: [], outputs: 0, transforms: [] };
     const chain = () => ({ transform(o) { rec.transforms.push(o); return chain(); }, draw(c, pos) { rec.draws.push(pos); return chain(); },
       async output() { rec.outputs++; return { response: () => new Response(new Uint8Array([137, 80, 78, 71])) }; } });
-    return { rec, IMAGES: { input() { rec.inputs++; return chain(); } } }; };
+    rec.texts = []; return { rec, IMAGES: { input() { rec.inputs++; return chain(); }, text(t, o) { rec.texts.push({ t, o }); return { text: t }; } } }; };
   const row = (sku, img, price) => ({ label: sku, qty: 1, unitPrice: price, imageUrl: img });
   const urls = (r) => r.map((x) => typeof x === 'string' ? x : x.collage);
 
@@ -264,14 +264,75 @@ const posts = (log) => log.filter(c => c.u.includes('/deliveries') && !c.u.inclu
     ok('ملحوظة advisory (الصف أخضر) مش warning', (rowR.advisories || []).some((a) => /٤ قطع|4 قطع/.test(a) && /مدموج/.test(a)) && !(rowR.warnings || []).length, { adv: rowR.advisories, w: rowR.warnings });
     ok('allowToOpenPackage مش متبعتة (CRP)', b.allowToOpenPackage === undefined); }
 
-  console.log('\n⑯ الـ binding غايب: الخانات المنفردة بتتبعت والـ collage بيفشل بملحوظة (من غير قص لـ٣ — مؤجَّل)');
+  console.log('\n⑯ الـ binding غايب على أوردر collage ← الصف يتوقف قبل الإنشاء (قرار أحمد 10-12 · v2.34.0)');
   { const { f, log } = mk(); const api = load(f); api.ensureNormalized(catalog);
     const o = order(['https://cdn.shopify.com/p1.png', 'https://cdn.shopify.com/p2.png', 'https://cdn.shopify.com/p3.png', 'https://cdn.shopify.com/p4.png']);
     const rowR = await api.uploadOneRE(env, 'tok', o, catalog, JOB, null);
-    const p = posts(log); const b = JSON.parse(p[0].body);
-    ok('الشحنة اتعملت (success)', rowR.status === 'success', rowR);
-    ok('خانتين منفردتين بس اتبعتوا', b.extraData?.businessProofOfReturnedPackages?.length === 2, b.extraData);
-    ok('proofImage = partial + ملحوظة بتسمّي السبب (IMAGES)', rowR.proofImage === 'partial' && (rowR.advisories || []).some((a) => /2 من 3/.test(a) && /IMAGES/.test(a)), { pi: rowR.proofImage, adv: rowR.advisories }); }
+    ok('الصف فشل (error) برسالة بتسمّي IMAGES', rowR.status === 'error' && /IMAGES/.test(rowR.error || ''), rowR);
+    ok('الرسالة بتقول مفيش شحنة اتعملت', /مفيش شحنة اتعملت/.test(rowR.error || ''), rowR.error);
+    ok('⛔ صفر طلب إنشاء شحنة لبوسطة', posts(log).length === 0, posts(log).length);
+    ok('ومفيش trackingNumber', !rowR.trackingNumber); }
+
+  console.log('\n⑯ب فشل رفع صورة منفردة على أوردر collage ← برضه توقف قبل الإنشاء');
+  { const { f, log } = mk({ putStatus: 500 }); const api = load(f); api.ensureNormalized(catalog);
+    const fi = fakeImages();
+    const o = order(['https://cdn.shopify.com/p1.png', 'https://cdn.shopify.com/p2.png', 'https://cdn.shopify.com/p3.png', 'https://cdn.shopify.com/p4.png']);
+    const rowR = await api.uploadOneRE({ ...env, IMAGES: fi.IMAGES }, 'tok', o, catalog, JOB, null);
+    ok('error + صفر شحنات', rowR.status === 'error' && posts(log).length === 0, { s: rowR.status, n: posts(log).length }); }
+
+  console.log('\n⑯ج الاستبدال: نفس الوقف قبل الإنشاء لما الـ binding غايب');
+  { const { f, log } = mk(); const api = load(f); api.ensureNormalized(catalog);
+    const o = order(['p1', 'p2', 'p3', 'p4'].map((n) => `https://cdn.shopify.com/${n}.png`));
+    o.outgoingItems = [{ label: 'SKU-B', qty: 1, unitPrice: 2400, imageUrl: 'https://cdn.shopify.com/out1.png' }];
+    const rowX = await api.uploadOneRE(env, 'tok', o, catalog, api.getJob('exchange'), null);
+    ok('error + صفر شحنات', rowX.status === 'error' && posts(log).length === 0, { s: rowX.status, n: posts(log).length }); }
+
+  console.log('\n⑲ اشتقاق المقاس: variantTitle / name / غير لاتيني');
+  { const api = load(async () => reply(200, {}));
+    ok('«Navy / 42» ← 42', api.itemSize({ variantTitle: 'Navy / 42' }) === '42');
+    ok('«43» ← 43', api.itemSize({ variantTitle: '43' }) === '43');
+    ok('Default Title ← fallback للـ name «Shoe - XL»', api.itemSize({ variantTitle: 'Default Title', name: 'Shoe - XL' }) === 'XL');
+    ok('name «NC1 - Navy / 42» ← 42', api.itemSize({ name: 'NC1 - Navy / 42' }) === '42');
+    ok('عربي ← null (الخط مالوش حروف عربي)', api.itemSize({ variantTitle: 'أسود / كبير' }) === null);
+    ok('مفيش ← null', api.itemSize({ name: 'X' }) === null);
+    const R = (n, sizes) => Array.from({ length: n }, (_, i) => ({ label: 'S' + i, qty: 1, unitPrice: 100 + i, imageUrl: `https://cdn.shopify.com/i${i}.png`, size: sizes[i] }));
+    ok('صورة واحدة = من غير تسميات', Object.keys(api.planProofSources(R(1, ['43'])).labels).length === 0);
+    const p2 = api.planProofSources(R(2, ['43', '45']));
+    ok('صورتين = تسمية لكل واحدة «Size: X»', p2.labels['https://cdn.shopify.com/i0.png'] === 'Size: 43' && p2.labels['https://cdn.shopify.com/i1.png'] === 'Size: 45', p2.labels);
+    const dup = [{ label: 'A', unitPrice: 5, imageUrl: 'https://cdn.shopify.com/x.png', size: '42' }, { label: 'B', unitPrice: 6, imageUrl: 'https://cdn.shopify.com/x.png', size: '43' }, { label: 'C', unitPrice: 7, imageUrl: 'https://cdn.shopify.com/y.png', size: '40' }];
+    ok('نفس الصورة بمقاسين = «Size: 42, 43»', api.planProofSources(dup).labels['https://cdn.shopify.com/x.png'] === 'Size: 42, 43', api.planProofSources(dup).labels); }
+
+  console.log('\n⑳ كتابة المقاس: أوردر بصورتين ← كل صورة بتتبني بالـ binding وعليها «Size: X»');
+  { const { f, log } = mk(); const api = load(f); api.ensureNormalized(catalog);
+    const fi = fakeImages();
+    const o = order(['https://cdn.shopify.com/p1.png', 'https://cdn.shopify.com/p2.png'], ['43', 'Navy / 46']);
+    const rowR = await api.uploadOneRE({ ...env, IMAGES: fi.IMAGES }, 'tok', o, catalog, JOB, null);
+    const b = JSON.parse(posts(log)[0].body);
+    ok('نجح بصورتين', rowR.status === 'success' && b.extraData?.businessProofOfReturnedPackages?.length === 2, rowR.error || b.extraData);
+    ok('نصّين مكتوبين: Size: 43 وSize: 46', fi.rec.texts.map((x) => x.t).sort().join('|') === 'Size: 43|Size: 46', fi.rec.texts);
+    ok('الخط محدد (URL)', fi.rec.texts.every((x) => /^https:\/\/fonts\.gstatic\.com\//.test(x.o.font.url)));
+    ok('proofImage = proof (مش collage) والصف أخضر', rowR.proofImage === 'proof' && !(rowR.warnings || []).length, rowR.proofImage); }
+
+  console.log('\n⑳ب صورة واحدة ← مفيش كتابة ولا استخدام للـ binding');
+  { const { f, log } = mk(); const api = load(f); api.ensureNormalized(catalog);
+    const fi = fakeImages();
+    const rowR = await api.uploadOneRE({ ...env, IMAGES: fi.IMAGES }, 'tok', order(['https://cdn.shopify.com/p1.png'], ['43']), catalog, JOB, null);
+    ok('نجح من غير binding', rowR.status === 'success' && fi.rec.inputs === 0 && fi.rec.texts.length === 0, { in: fi.rec.inputs, t: fi.rec.texts }); }
+
+  console.log('\n⑳ج فشل كتابة المقاس على أوردر ≤٣ (من غير collage) ← الصورة الأصلية + ملحوظة، مش وقف');
+  { const { f, log } = mk(); const api = load(f); api.ensureNormalized(catalog);
+    const o = order(['https://cdn.shopify.com/p1.png', 'https://cdn.shopify.com/p2.png'], ['43', '46']);
+    const rowR = await api.uploadOneRE(env, 'tok', o, catalog, JOB, null);   // من غير IMAGES
+    ok('الشحنة اتعملت بصورتين أصليتين', rowR.status === 'success' && JSON.parse(posts(log)[0].body).extraData.businessProofOfReturnedPackages.length === 2, rowR.error);
+    ok('ملحوظة advisory إن المقاس ما اتكتبش', (rowR.advisories || []).some((a) => /المقاس ما اتكتبش/.test(a)) && !(rowR.warnings || []).length, rowR.advisories); }
+
+  console.log('\n⑳د collage (٤ صور): كل خلية عليها مقاسها + الخانات المنفردة كمان');
+  { const { f, log } = mk(); const api = load(f); api.ensureNormalized(catalog);
+    const fi = fakeImages();
+    const o = order(['p1', 'p2', 'p3', 'p4'].map((n) => `https://cdn.shopify.com/${n}.png`), ['43', '44', '45', '46']);
+    const rowR = await api.uploadOneRE({ ...env, IMAGES: fi.IMAGES }, 'tok', o, catalog, JOB, null);
+    ok('نجح collage', rowR.status === 'success' && rowR.proofImage === 'collage', rowR.error);
+    ok('٤ نصوص (واحد لكل قطعة)', fi.rec.texts.length === 4 && fi.rec.texts.every((x) => /^Size: 4[3-6]$/.test(x.t)), fi.rec.texts); }
 
   console.log('\n⑰ الاستبدال بـ٥ صور راجعة: proof بـ٣ (collage) + الخارج على 2150 زي ما هو');
   { const { f, log } = mk(); const api = load(f); api.ensureNormalized(catalog);
