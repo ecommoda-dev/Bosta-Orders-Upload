@@ -179,7 +179,7 @@ const TOOL_NAME      = 'bosta_orders_upload';    // s1 — الشحن العاد
 const TOOL_NAME_RE   = 'bosta_exchange_export';  // الاسترجاع/الاستبدال — القيمة التاريخية، ٥٦٦ صف من 05-05-2026
 // تاب السجل بيقرا الاتنين — من غير ده الدمج بيقطع تاريخ الموظف نُصّين.
 const LOG_TOOLS      = [TOOL_NAME, TOOL_NAME_RE];
-const WORKER_VERSION = '2.34.0';
+const WORKER_VERSION = '2.34.1';
 const API_VERSION    = '2026-01';
 
 // ─── §CONSTANTS::jobs ───
@@ -3274,10 +3274,10 @@ function planProofSources(rows) {
   });
   const items = [...byUrl.values()].sort((a, b) => b.price - a.price || a.i - b.i);
   const n = items.length;
-  // 🏷️ قرار أحمد 10-12-2026: المقاس بيتكتب على الصور لما فيه **أكتر من صورة** (٢ فأكتر) —
-  //    مصدره صفوف الدورة. `sources.labels` = { رابط الصورة ← «Size: 43» }. صورة واحدة = من غير كتابة.
+  // 🏷️ المقاس بيتكتب على كل صورة راجعة لها مقاس، حتى لو صورة واحدة.
+  //    مصدره صفوف الدورة. `sources.labels` = { رابط الصورة ← «Size: 43» }.
   const labels = {};
-  if (n >= 2) for (const x of items) if (x.sizes.length) labels[x.url] = `Size: ${x.sizes.join(', ')}`;
+  for (const x of items) if (x.sizes.length) labels[x.url] = `Size: ${x.sizes.join(', ')}`;
   const done = (arr) => { arr.labels = labels; return arr; };
   if (n <= PROOF_SLOTS) return done(items.map((x) => x.url));
   const base = Math.floor(n / PROOF_SLOTS), rem = n % PROOF_SLOTS;

@@ -296,7 +296,7 @@ const posts = (log) => log.filter(c => c.u.includes('/deliveries') && !c.u.inclu
     ok('عربي ← null (الخط مالوش حروف عربي)', api.itemSize({ variantTitle: 'أسود / كبير' }) === null);
     ok('مفيش ← null', api.itemSize({ name: 'X' }) === null);
     const R = (n, sizes) => Array.from({ length: n }, (_, i) => ({ label: 'S' + i, qty: 1, unitPrice: 100 + i, imageUrl: `https://cdn.shopify.com/i${i}.png`, size: sizes[i] }));
-    ok('صورة واحدة = من غير تسميات', Object.keys(api.planProofSources(R(1, ['43'])).labels).length === 0);
+    ok('صورة واحدة = تسمية بالمقاس', api.planProofSources(R(1, ['43'])).labels['https://cdn.shopify.com/i0.png'] === 'Size: 43');
     const p2 = api.planProofSources(R(2, ['43', '45']));
     ok('صورتين = تسمية لكل واحدة «Size: X»', p2.labels['https://cdn.shopify.com/i0.png'] === 'Size: 43' && p2.labels['https://cdn.shopify.com/i1.png'] === 'Size: 45', p2.labels);
     const dup = [{ label: 'A', unitPrice: 5, imageUrl: 'https://cdn.shopify.com/x.png', size: '42' }, { label: 'B', unitPrice: 6, imageUrl: 'https://cdn.shopify.com/x.png', size: '43' }, { label: 'C', unitPrice: 7, imageUrl: 'https://cdn.shopify.com/y.png', size: '40' }];
@@ -313,13 +313,18 @@ const posts = (log) => log.filter(c => c.u.includes('/deliveries') && !c.u.inclu
     ok('الخط محدد (URL)', fi.rec.texts.every((x) => /^https:\/\/fonts\.gstatic\.com\//.test(x.o.font.url)));
     ok('proofImage = proof (مش collage) والصف أخضر', rowR.proofImage === 'proof' && !(rowR.warnings || []).length, rowR.proofImage); }
 
-  console.log('\n⑳ب صورة واحدة ← مفيش كتابة ولا استخدام للـ binding');
+  console.log('\n⑳ب صورة واحدة ← المقاس بيتكتب عليها');
   { const { f, log } = mk(); const api = load(f); api.ensureNormalized(catalog);
     const fi = fakeImages();
     const rowR = await api.uploadOneRE({ ...env, IMAGES: fi.IMAGES }, 'tok', order(['https://cdn.shopify.com/p1.png'], ['43']), catalog, JOB, null);
-    ok('نجح من غير binding', rowR.status === 'success' && fi.rec.inputs === 0 && fi.rec.texts.length === 0, { in: fi.rec.inputs, t: fi.rec.texts }); }
+    ok('الشحنة اتعملت بصورة راجعة واحدة', rowR.status === 'success' && JSON.parse(posts(log)[0].body).extraData.businessProofOfReturnedPackages.length === 1, rowR.error);
+    ok('المقاس اتكتب على الصورة الوحيدة', fi.rec.texts.length === 1 && fi.rec.texts[0].t === 'Size: 43', fi.rec.texts); }
 
   console.log('\n⑳ج فشل كتابة المقاس على أوردر ≤٣ (من غير collage) ← الصورة الأصلية + ملحوظة، مش وقف');
+  { const { f, log } = mk(); const api = load(f); api.ensureNormalized(catalog);
+    const rowR = await api.uploadOneRE(env, 'tok', order(['https://cdn.shopify.com/p1.png'], ['43']), catalog, JOB, null);   // من غير IMAGES
+    ok('صورة واحدة: الشحنة اتعملت بالصورة الأصلية', rowR.status === 'success' && JSON.parse(posts(log)[0].body).extraData.businessProofOfReturnedPackages.length === 1, rowR.error);
+    ok('صورة واحدة: ملحوظة إن المقاس ما اتكتبش', (rowR.advisories || []).some((a) => /المقاس ما اتكتبش/.test(a)), rowR.advisories); }
   { const { f, log } = mk(); const api = load(f); api.ensureNormalized(catalog);
     const o = order(['https://cdn.shopify.com/p1.png', 'https://cdn.shopify.com/p2.png'], ['43', '46']);
     const rowR = await api.uploadOneRE(env, 'tok', o, catalog, JOB, null);   // من غير IMAGES
