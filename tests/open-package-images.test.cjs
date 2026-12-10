@@ -14,7 +14,7 @@ let pass = 0, fail = 0;
 const ok = (l, c, x) => { if (c) { pass++; console.log(`  ✅ ${l}`); } else { fail++; console.log(`  ❌ ${l}  →  ${JSON.stringify(x)}`); } };
 const reply = (status, body) => ({ ok: status >= 200 && status < 300, status, text: async () => JSON.stringify(body), json: async () => body,
   headers: { get: () => 'image/png' }, arrayBuffer: async () => new ArrayBuffer(8) });
-const load = (f) => new Function('fetch', 'caches', src + '\nreturn { itemSize, uploadOneRE, ensureNormalized, getJob, createDeliveryWithImages, cycleImageUrls, buildPayloadParts, fetchProductImageUrls, planProofSources, proofTileCells, humanizeBostaError };')(f, { default: { match: async () => null, put: async () => {} } });
+const load = (f) => new Function('fetch', 'caches', src + '\nreturn { itemSize, resolveReturnItems, uploadOneRE, ensureNormalized, getJob, createDeliveryWithImages, cycleImageUrls, buildPayloadParts, fetchProductImageUrls, planProofSources, proofTileCells, humanizeBostaError };')(f, { default: { match: async () => null, put: async () => {} } });
 
 const D = (id, name, nameAr) => ({ id, name, nameAr, zone: 'Z', zoneAr: '', dropOff: true });
 const catalog = { cities: [{ cityId: 'FceDyHXwpSYYF9zGW', cityName: 'Cairo', cityAr: 'القاهرة', districts: [D('c1', 'Nasr City', 'مدينة نصر')] }] };
@@ -295,6 +295,25 @@ const posts = (log) => log.filter(c => c.u.includes('/deliveries') && !c.u.inclu
     ok('name «NC1 - Navy / 42» ← 42', api.itemSize({ name: 'NC1 - Navy / 42' }) === '42');
     ok('عربي ← null (الخط مالوش حروف عربي)', api.itemSize({ variantTitle: 'أسود / كبير' }) === null);
     ok('مفيش ← null', api.itemSize({ name: 'X' }) === null);
+    // 🔴 v2.34.2 — المصدر الأكيد selectedOptions (نفس مصدر Orders-Packing-Checker)
+    const so = (...o) => ({ variant: { selectedOptions: o.map(([name, value]) => ({ name, value })) } });
+    ok('option «Shoe size» ← المقاس', api.itemSize({ ...so(['Shoe size', '43']), variantTitle: '43' }) === '43');
+    ok('option «size» (حروف صغيرة) ← المقاس', api.itemSize(so(['size', '41'])) === '41');
+    ok('option «المقاس» ← المقاس', api.itemSize(so(['المقاس', '42'])) === '42');
+    ok('مقاس نصفي «44.½» ← 44.5', api.itemSize(so(['Shoe size', '44.½'])) === '44.5');
+    ok('«41.⅓» ← «41 1/3»', api.itemSize(so(['Shoe size', '41.⅓'])) === '41 1/3');
+    ok('«42½» (من غير نقطة) ← 42.5', api.itemSize(so(['Shoe size', '42½'])) === '42.5');
+    ok('🔴 option لون بس ← null (مش «Size: Black»)', api.itemSize({ ...so(['Color', 'Black']), variantTitle: 'Black' }) === null);
+    ok('لون + مقاس ← المقاس بغض النظر عن الترتيب', api.itemSize(so(['Color', 'Black'], ['Size', '43'])) === '43');
+    ok('selectedOptions بتكسب على variantTitle المضلل', api.itemSize({ ...so(['Shoe size', '44']), variantTitle: 'Black' }) === '44');
+    ok('🔴 fallback: variantTitle لون («Black») ← null', api.itemSize({ variantTitle: 'Black' }) === null);
+    ok('🔴 fallback: «Navy / Black» ← null', api.itemSize({ variantTitle: 'Navy / Black' }) === null);
+    ok('🔴 fallback: name «… - in Black» ← null', api.itemSize({ name: 'Columbia Sneaker - in Black' }) === null);
+    ok('fallback: name «… - in Black - 43» ← 43', api.itemSize({ name: 'Columbia Sneaker - in Black - 43' }) === '43');
+    ok('variant null ← fallback variantTitle', api.itemSize({ variant: null, variantTitle: '44' }) === '44');
+    { const cyc = { returnLineItems: { edges: [li('S1', 'https://cdn.shopify.com/a.png', '44.½')] } };
+      cyc.returnLineItems.edges[0].node.fulfillmentLineItem.lineItem.variant = { selectedOptions: [{ name: 'Shoe size', value: '44.½' }] };
+      ok('resolveReturnItems بتمرّر selectedOptions لـ size', api.resolveReturnItems(cyc)[0].size === '44.5', api.resolveReturnItems(cyc)); }
     const R = (n, sizes) => Array.from({ length: n }, (_, i) => ({ label: 'S' + i, qty: 1, unitPrice: 100 + i, imageUrl: `https://cdn.shopify.com/i${i}.png`, size: sizes[i] }));
     ok('صورة واحدة = تسمية بالمقاس', api.planProofSources(R(1, ['43'])).labels['https://cdn.shopify.com/i0.png'] === 'Size: 43');
     const p2 = api.planProofSources(R(2, ['43', '45']));
@@ -330,6 +349,16 @@ const posts = (log) => log.filter(c => c.u.includes('/deliveries') && !c.u.inclu
     const rowR = await api.uploadOneRE(env, 'tok', o, catalog, JOB, null);   // من غير IMAGES
     ok('الشحنة اتعملت بصورتين أصليتين', rowR.status === 'success' && JSON.parse(posts(log)[0].body).extraData.businessProofOfReturnedPackages.length === 2, rowR.error);
     ok('ملحوظة advisory إن المقاس ما اتكتبش', (rowR.advisories || []).some((a) => /المقاس ما اتكتبش/.test(a)) && !(rowR.warnings || []).length, rowR.advisories); }
+
+  console.log('\n⑳ج٢ فشل **رفع** الصورة المكتوب عليها المقاس (مش الكتابة) ← الأصلية، ومن غير ملحوظة «المقاس ما اتكتبش» المضلّلة');
+  { const { f: f0, log } = mk(); let puts = 0;
+    const f = async (url, opts = {}) => (String(url).startsWith('https://storage.googleapis.com/') && ++puts === 1 ? reply(403, {}) : f0(url, opts));
+    const api = load(f); api.ensureNormalized(catalog);
+    const fi = fakeImages();
+    const rowR = await api.uploadOneRE({ ...env, IMAGES: fi.IMAGES }, 'tok', order(['https://cdn.shopify.com/p1.png'], ['43']), catalog, JOB, null);
+    ok('الشحنة اتعملت بصورة راجعة (الأصلية)', rowR.status === 'success' && JSON.parse(posts(log)[0].body).extraData.businessProofOfReturnedPackages.length === 1, rowR.error);
+    ok('المقاس اترسم (الرسم نجح) والرفع الأول فشل ورفع الأصلية نجح', fi.rec.texts.length === 1 && puts === 2, { t: fi.rec.texts.length, puts });
+    ok('🔴 مفيش ملحوظة «المقاس ما اتكتبش» (الكتابة ما فشلتش)', !(rowR.advisories || []).some((a) => /المقاس ما اتكتبش/.test(a)), rowR.advisories); }
 
   console.log('\n⑳د collage (٤ صور): كل خلية عليها مقاسها + الخانات المنفردة كمان');
   { const { f, log } = mk(); const api = load(f); api.ensureNormalized(catalog);

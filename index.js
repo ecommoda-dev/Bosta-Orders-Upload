@@ -179,7 +179,7 @@ const TOOL_NAME      = 'bosta_orders_upload';    // s1 — الشحن العاد
 const TOOL_NAME_RE   = 'bosta_exchange_export';  // الاسترجاع/الاستبدال — القيمة التاريخية، ٥٦٦ صف من 05-05-2026
 // تاب السجل بيقرا الاتنين — من غير ده الدمج بيقطع تاريخ الموظف نُصّين.
 const LOG_TOOLS      = [TOOL_NAME, TOOL_NAME_RE];
-const WORKER_VERSION = '2.34.1';
+const WORKER_VERSION = '2.34.2';
 const API_VERSION    = '2026-01';
 
 // ─── §CONSTANTS::jobs ───
@@ -1734,7 +1734,7 @@ function buildReDetailsQuery() {
                       quantity
                       ... on ReturnLineItem {
                         fulfillmentLineItem {
-                          lineItem { sku name variantTitle originalUnitPriceSet { shopMoney { amount } } image { url } }
+                          lineItem { sku name variantTitle variant { selectedOptions { name value } } originalUnitPriceSet { shopMoney { amount } } image { url } }
                         }
                       }
                     }
@@ -3367,11 +3367,13 @@ async function uploadProofKeys(env, sources) {
     try {
       if (typeof src === 'string') {
         if (labels[src]) {
-          try {
-            const c = await buildProofCollage(env, [src], [labels[src]]);
-            keys.push(await uploadProofBytes(env, c.bytes, c.ctype));
-            continue;
-          } catch (e) { captionErr = e; if (hasCollage) throw e; }
+          let c = null;
+          try { c = await buildProofCollage(env, [src], [labels[src]]); }
+          catch (e) { captionErr = e; if (hasCollage) throw e; }   // فشل رسم المقاس = الأصلية + ملحوظة
+          if (c) {
+            try { keys.push(await uploadProofBytes(env, c.bytes, c.ctype)); continue; }
+            catch (e) { if (hasCollage) throw e; }   // فشل **رفع** (مش رسم): الأصلية من غير ملحوظة «المقاس ما اتكتبش»
+          }
         }
         keys.push(await uploadReturnProofImage(env, src));
         continue;
@@ -3998,16 +4000,36 @@ async function runBatch(items, worker, concurrency) {
 // `returns[]` ومش قادرة تعيد تجميعها بطريقة ما قبل v5.2.0 (Rule 15 ②).
 // بيغذّي `returnSpecs` في **النوعين** — مقيس حيًا: بوسطة بتخزّن الطرد الراجع
 // تحت `returnSpecs` في 25 و30 على السواء.
-// 🏷️ المقاس اللي بيتكتب على صور الراجع (v2.34.0): آخر جزء من `variantTitle` («Navy / 42» ← 42)،
-//    وfallback لآخر جزء بعد « - » في `name`. لاتيني بسيط بس (الخط المستخدم في `.text()` مالوش
-//    حروف عربي) — غير كده `null` والصورة بتتبعت من غير كلمة.
+// 🏷️ المقاس اللي بيتكتب على صور الراجع (v2.34.0 · اتصلّح v2.34.2).
+//    ① **المصدر الأكيد:** `variant.selectedOptions` — الـ option اللي اسمه فيه `size` أو `مقاس`
+//       (على المتجر: `Shoe size` أو `size`) — نفس مصدر Orders-Packing-Checker. من غير option مقاس
+//       (مثلًا option لون بس) = `null`، مابنخمّنش.
+//    ② **fallback** لما `selectedOptions` مش موجودة (variant اتمسح · استعلام قديم): آخر جزء من
+//       `variantTitle` («Navy / 42») وبعده آخر جزء بعد « - » في `name` — **بشرط** يبان مقاس (رقم
+//       أو XS…XXXL)، فلون زي «Black» عمره ما يتكتب «Size: Black».
+//    الكسور (½ ⅓ …) بتتحوّل لأرقام ASCII (`44.½` ← `44.5` · `41.⅓` ← `41 1/3`) — الخط مالوش
+//    ضمان لرموزها. لاتيني بسيط بس غير كده `null` والصورة بتتبعت من غير كلمة.
+const SIZE_OPTION_RE = /size|مقاس/i;
+const SIZE_FRACTIONS = [[/\.?\s*½/g, '.5'], [/\.?\s*¼/g, '.25'], [/\.?\s*¾/g, '.75'], [/\.?\s*⅓/g, ' 1/3'], [/\.?\s*⅔/g, ' 2/3']];
+const SIZE_LOOKS_LIKE_RE = /^(?:\d{1,3}(?:\.\d{1,2}| \d\/\d)?|(?:[2-5]?XL|XXS|XS|S|M|L))$/i;
+function normalizeSizeText(raw) {
+  let v = String(cleanText(raw) || '');
+  for (const [re, to] of SIZE_FRACTIONS) v = v.replace(re, to);
+  v = v.replace(/\s+/g, ' ').trim();
+  return /^[\x20-\x7E]{1,12}$/.test(v) ? v : null;
+}
 function itemSize(li) {
+  const opts = li?.variant?.selectedOptions;
+  if (Array.isArray(opts) && opts.length) {
+    const o = opts.find((x) => SIZE_OPTION_RE.test(String(x?.name || '')) && cleanText(x?.value));
+    return o ? normalizeSizeText(o.value) : null;
+  }
   const vt = cleanText(li?.variantTitle);
   let v = vt && vt.toLowerCase() !== 'default title' ? vt : null;
   if (!v) { const m = String(cleanText(li?.name) || '').match(/ - ([^-]+)$/); v = m ? m[1] : null; }
   if (!v) return null;
-  const size = v.split('/').pop().trim();
-  return /^[\x20-\x7E]{1,12}$/.test(size) ? size : null;
+  const size = normalizeSizeText(v.split('/').pop());
+  return size && SIZE_LOOKS_LIKE_RE.test(size) ? size : null;
 }
 
 function resolveReturnItems(cycle) {
@@ -5104,7 +5126,7 @@ export default {
         checks.push({
           ok: !!env.IMAGES, label: 'Images binding (دمج صور الراجع)',
           detail: env.IMAGES ? 'مفعّل'
-            : 'ناقص — [images] binding = "IMAGES" في wrangler.toml؛ من غيره أوردر الراجع اللي فيه +٣ صور بيتبعت بصور ناقصة',
+            : 'ناقص — [images] binding = "IMAGES" في wrangler.toml؛ من غيره أوردر الراجع اللي فيه +٣ صور بيتوقف قبل الإنشاء، والمقاس مابيتكتبش على الصور',
         });
         checks.push({ ok: true, label: 'الـ Origin', detail: request.headers.get('Origin') || '—' });
         checks.push({ ok: true, label: 'نسخة الـ Worker', detail: WORKER_VERSION });
