@@ -151,6 +151,12 @@ const req=(action,body)=>({method:body?'POST':'GET',url:`https://w/?action=${act
   ok('🔴 وصف metafields_change اتكتب',
      bound.some(x=>x.b[1]==='metafields_change' && x.b[2]==='update' && x.b[10]==='In-Return'),
      bound.map(x=>x.b[1]));
+  // v2.34.3 — الشكل الموحّد (Rule 9): metafieldKey بدون custom. + newValue + workerTimestamp في أول مستوى
+  ok('🔴 وصف metafields_change بالشكل الموحّد (metafieldKey/newValue/workerTimestamp)',
+     bound.some(x=>{ if(x.b[1]!=='metafields_change'||x.b[2]!=='update') return false;
+       const e=x.b.map(v=>{try{return typeof v==='string'&&v[0]==='{'?JSON.parse(v):null}catch(_){return null}}).find(o=>o&&o.metafieldKey);
+       return !!e && e.metafieldKey==='status_2_r_e' && e.newValue==='In-Return' && !!e.workerTimestamp && !!e.sourceTool; }),
+     bound.filter(x=>x.b[1]==='metafields_change').map(x=>x.b[x.b.length-1]));
 
   console.log('\n③ حارس الكوريَر — طلب أحمد');
   detailOrder.courier={value:'Aramex'};

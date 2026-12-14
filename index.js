@@ -1,8 +1,12 @@
 // ══════════════════════════════════════════════════════════════
 // EcomModa — Bosta-Orders-Upload (v2.0.0)
-// skills: worker-builder v3.6.0 · html-builder v7.2.0 · constants v3.1.0 ·
+// skills: worker-builder v4.5.0 · html-builder v7.2.0 · constants v6.4.0 ·
 //         bosta-api-helper v5.0.0 · shopify-graphql-helper v2.2.0 ·
-//         order-lifecycle v1.6.0 — 22-09-2026
+//         order-lifecycle v1.18.0 — 14-12-2026
+// v2.34.3 (14-12-2026) — شكل صف `metafields_change` موحَّد (بلاغ ORDER-PRINTER-ZONE-REASSIGN-SOURCETOOL-ISSUE §7):
+//   `extra.metafieldKey = 'status_2_r_e'` (كان `custom.status_2_r_e`) + `newValue` + `workerTimestamp` في المكانين
+//   (`upload_re` و`confirm_upload` بالإكسيل). `sourceTool = 'bosta_exchange_export'` و`source` ما اتغيّروش.
+//   القديم: `fix-bosta-exchange-export-mfshape.sql`. صفر تغيير تشغيلي.
 // ⚠️ اللي اتراجع بندًا بندًا في v2.7.0: `worker-builder` 5A ④ (حالات النتيجة)
 //    و⑭ (`type` بالأثر الخارجي) و`html-builder` Step 3C. الباقي متوارث.
 // ⚠️ وv2.8.1: `worker-builder` Step 7-ج بس (الحارس الديناميكي لقيم اللوج —
@@ -179,7 +183,7 @@ const TOOL_NAME      = 'bosta_orders_upload';    // s1 — الشحن العاد
 const TOOL_NAME_RE   = 'bosta_exchange_export';  // الاسترجاع/الاستبدال — القيمة التاريخية، ٥٦٦ صف من 05-05-2026
 // تاب السجل بيقرا الاتنين — من غير ده الدمج بيقطع تاريخ الموظف نُصّين.
 const LOG_TOOLS      = [TOOL_NAME, TOOL_NAME_RE];
-const WORKER_VERSION = '2.34.2';
+const WORKER_VERSION = '2.34.3';
 const API_VERSION    = '2026-01';
 
 // ─── §CONSTANTS::jobs ───
@@ -5499,7 +5503,10 @@ export default {
             valueAfter: job.uploadStatus,
             notes: `status_2_r_e: ${before} → ${job.uploadStatus} (via ${job.tool} · ${job.uploadedType})`,
             extra: {
-              metafieldKey: 'custom.status_2_r_e', sourceTool: job.tool,
+              // v2.34.3 (14-12-2026): `metafieldKey` بدون `custom.` + `newValue` + `workerTimestamp` — نفس شكل `order_status`
+              // (Rule 9 · order-lifecycle v1.18.0). قبل كده كان `custom.status_2_r_e` ومن غير `newValue`.
+              metafieldKey: 'status_2_r_e', newValue: job.uploadStatus, workerTimestamp: new Date().toISOString(),
+              sourceTool: job.tool,
               jobType: job.jobType, source: 'upload_re',
               tracking_number: r.trackingNumber,
             },
@@ -5808,7 +5815,8 @@ export default {
           valueBefore: order.s2Status || job.expectedStatus,
           valueAfter: job.nextStatus,
           notes: `status_2_r_e: ${order.s2Status || job.expectedStatus} → ${job.nextStatus} (via ${job.tool})`,
-          extra: { metafieldKey: 'custom.status_2_r_e', sourceTool: job.tool, jobType: job.jobType },
+          extra: { metafieldKey: 'status_2_r_e', newValue: job.nextStatus, workerTimestamp: new Date().toISOString(),
+                   sourceTool: job.tool, jobType: job.jobType },   // v2.34.3 — الشكل الموحّد (Rule 9)
         })));
 
         return json({ ok: true, count: orders.length, updatedTo: job.nextStatus }, 200, request);
