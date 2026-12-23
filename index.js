@@ -5101,11 +5101,12 @@ async function reupBostaSearch(env, body) {
 // أصلها في `oldType`. أي نوع مش مفهوم = `'?'`: يمنع، وعمره ما يتلغي.
 function reupShipmentJob(d) {
   const code = Number(d?.type?.code);
-  const text = cleanText(d?.type?.value || (typeof d?.type === 'string' ? d.type : '')).toLowerCase();
+  // ⚠️ `type` ممكن يرجع نص (`Bosta-Orders-Returned-Scanner` بيقرا `d.type?.value || d.type`)
+  const text = cleanText(d?.type?.value || (typeof d?.type === 'string' ? d.type : '')).replace(/_/g, ' ').toLowerCase();
   if (code === 10 || (!code && text === 'send')) return JOB_S1;
   if (code === 25 || (!code && text === 'customer return pickup')) return JOB_RETURN;
   if (code === 30 || (!code && text === 'exchange')) return JOB_EXCHANGE;
-  if (code === 20) {
+  if (code === 20 || (!code && (text === 'return to origin' || text === 'rto'))) {
     const old = cleanText(d?.oldType || d?.type_before).toUpperCase();
     if (old === 'SEND') return JOB_S1;
     if (old === 'EXCHANGE') return JOB_EXCHANGE;
@@ -5122,7 +5123,8 @@ function reupShipment(d) {
   let cls = REUP_GONE_STATES.has(stateCode) ? 'gone'
     : REUP_CANCELLABLE_STATES.has(stateCode) ? 'cancellable'
     : REUP_DONE_STATES.has(stateCode) ? 'done' : 'inflight';
-  if (typeCode === 20 && cls === 'cancellable') cls = 'inflight';
+  const typeText = cleanText(d?.type?.value || (typeof d?.type === 'string' ? d.type : '')).replace(/_/g, ' ').toLowerCase();
+  if ((typeCode === 20 || typeText === 'return to origin' || typeText === 'rto') && cls === 'cancellable') cls = 'inflight';
   return {
     trackingNumber: cleanText(d?.trackingNumber),
     jobType: reupShipmentJob(d),
@@ -5275,7 +5277,7 @@ async function reupLookup(env, token, catalog, query) {
   out.shopifyTracking = jobType === JOB_S1 ? trackS1 : trackS2;
 
   // ─── R/E: الدورة المفتوحة من نفس قراءة الرفع ───
-  let reOrder = null, analysis = null, cycleStart = null;
+  let reOrder = null, analysis = null, cycleStart = null, cycleNum = 0;
   if (jobType !== JOB_S1) {
     const [details] = await fetchNodesWithCostFallback(env, token, buildReDetailsQuery(), [gid], 'reupReDetails');
     if (!details) return { ok: false, code: 'ORDER_NOT_READABLE', error: `معرفناش نقرا دورة ${name} من شوبيفاي` };
@@ -5283,6 +5285,7 @@ async function reupLookup(env, token, catalog, query) {
     reOrder = { ...details, currentCycle: analysis.current, outgoingItems: analysis.outgoing.items,
       cycleName: analysis.info.currentCycleName };
     cycleStart = Date.parse(analysis.current?.createdAt) || null;
+    cycleNum = Number(cleanText(analysis.current?.name).match(/-R(\d+)$/i)?.[1] || 0);
     if (analysis.info.blocked) {
       block(analysis.info.blockReason.code, analysis.info.blockReason.action);
     }
@@ -5318,7 +5321,10 @@ async function reupLookup(env, token, catalog, query) {
     }
     // شحنة خلصت من دورة أقدم من الدورة المفتوحة = تاريخ، مش مانع
     const created = Date.parse(s.createdAt) || null;
-    if (s.cls === 'done' && jobType !== JOB_S1 && cycleStart && created && created < cycleStart) {
+    // الأقدم = اتعملت قبل الدورة المفتوحة، أو مرجعها لدورة برقم أصغر (`-R1` والمفتوحة R2)
+    const urefNum = Number(cleanText(s.uref).match(/-(?:R|EX)(\d+)/i)?.[1] || 0);
+    const older = (cycleStart && created && created < cycleStart) || (urefNum && cycleNum && urefNum < cycleNum);
+    if (s.cls === 'done' && jobType !== JOB_S1 && older) {
       s.role = 'history';
       continue;
     }
@@ -5574,7 +5580,7 @@ async function reupExecute(env, token, catalog, job, employee, look, override) {
 // §HANDLER
 // ══════════════════════════════════════════════════════════════
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     // ALWAYS first: CORS preflight
     if (request.method === 'OPTIONS')
       return new Response(null, { status: 204, headers: getCORS(request) });
@@ -6215,7 +6221,11 @@ export default {
         const body = await request.json().catch(() => ({}));
         const token = await getAccessToken(env);
         const catalog = await getCatalog(env);
-        const out = await reupRun(env, token, catalog, body);
+        // 🔴 بين الإلغاء والإنشاء ممنوع التوقف: لو الصفحة اتقفلت أو الشبكة قطعت، التنفيذ
+        //    بيكمّل (`waitUntil`) بدل ما يسيب أوردر شحنته اتلغت والجديدة ما اتعملتش.
+        const run = reupRun(env, token, catalog, body);
+        ctx?.waitUntil?.(run.catch(() => {}));
+        const out = await run;
         return json(out.json, out.status, request);
       }
 
