@@ -183,7 +183,7 @@ const TOOL_NAME      = 'bosta_orders_upload';    // s1 — الشحن العاد
 const TOOL_NAME_RE   = 'bosta_exchange_export';  // الاسترجاع/الاستبدال — القيمة التاريخية، ٥٦٦ صف من 05-05-2026
 // تاب السجل بيقرا الاتنين — من غير ده الدمج بيقطع تاريخ الموظف نُصّين.
 const LOG_TOOLS      = [TOOL_NAME, TOOL_NAME_RE];
-const WORKER_VERSION = '2.35.0';
+const WORKER_VERSION = '2.36.0';
 const API_VERSION    = '2026-01';
 
 // ─── §CONSTANTS::jobs ───
@@ -2511,6 +2511,15 @@ function dominates(a, b) {
   return a.matched.length > b.matched.length && a.matched.includes(b.matched);
 }
 
+// ─── §BOSTA::compoundParts — v2.36.0 (طلب أحمد 23-12-2026 · #71899) ───
+// اسم منطقة مركّب «المقطم - الهضبه الوسطي» العميل بيكتبه بأي ترتيب («الهضبه الوسطي المقطم»).
+// ⚠️ لازم **كل** الأجزاء في **نفس الخانة**، وكل جزء ≥٣ حروف. التقسيم على شرطة جنبها مسافة بس
+//    (فـ«6-October» مابيتقسمش). الأجزاء من الاسم الخام لأن `normText` بتشيل الشرطة.
+function compoundParts(rawName) {
+  const parts = String(rawName || '').split(/\s+-\s*|\s*-\s+/).map(normText);
+  return parts.length > 1 && parts.every(x => x.length >= 3) ? parts : null;
+}
+
 // ─── §BOSTA::matchDistrictsIn ───
 // مطابقة مناطق مدينة واحدة على خانات العنوان. بترجّع كل الإصابات مرتّبة.
 // ⚠️ `sourceList` بيسمح بمطابقة **المقفولة** بنفس الترجيح بالظبط (8.11) — من
@@ -2535,8 +2544,13 @@ function matchDistrictsIn(city, fields, zoneOnly, sourceList) {
     const ftext = f.textN;
     if (!ftext) continue;
     for (const d of pool) {
-      for (const n of [d.nameN, d.nameArN]) {
-        if (!n || n.length < 3 || !containsName(ftext, n)) continue;
+      for (const [n, rawName] of [[d.nameN, d.name], [d.nameArN, d.nameAr]]) {
+        if (!n || n.length < 3) continue;
+        if (!containsName(ftext, n)) {
+          const parts = compoundParts(rawName);
+          // كل جزء لازم يبقى في نفس نسخة النص (النسخ مفصولة بـ«|» — مرادفات v2.35.0)
+          if (!parts || !ftext.split(' | ').some(t => parts.every(x => containsName(t, x)))) continue;
+        }
         const isAr = n === d.nameArN;
         const hit = {
           id: d.id, name: d.name, nameAr: d.nameAr, zone: d.zone,
@@ -2705,6 +2719,8 @@ function resolveAddress(order, catalog) {
   const { matches, fieldMissing } = matchDistrict(city, fields, row.zoneOnly);
 
   const base = {
+    // v2.36.0 — مدن مكتوبة في العنوان، بتتعرض كأزرار مع «احتمالات متعددة» بس
+    addressZones: matches.length > 1 ? findLocalZones(city, fields) : [],
     ok: true,
     province: row.province,
     cityId: row.cityId,
@@ -3701,6 +3717,7 @@ function buildRow(order, catalog) {
     crossCity:   plan.ok ? (plan.crossCity || []) : [],
     // زون جوّه نفس المدينة — المدينة صح، والزون بيقصّر قايمة الاختيار
     localZones:  plan.ok ? (plan.localZones || []) : [],
+    addressZones: plan.ok ? (plan.addressZones || []) : [],
     // 🔴 درجة الزون — الصف ده هيترفع بـ`zoneId` مش بالمحافظة (8.5 درجة ٤)
     zoneId:      plan.ok ? (plan.zoneId || null) : null,
     zoneName:    plan.ok ? (plan.zoneName || null) : null,
@@ -4727,6 +4744,7 @@ function buildReRow(order, catalog, job, cycleAnalysis) {
     cityDoubt:    plan.ok ? !!plan.cityDoubt : false,
     crossCity:    plan.ok ? (plan.crossCity || []) : [],
     localZones:   plan.ok ? (plan.localZones || []) : [],
+    addressZones: plan.ok ? (plan.addressZones || []) : [],
     zoneId:       plan.ok ? (plan.zoneId || null) : null,
     zoneName:     plan.ok ? (plan.zoneName || null) : null,
     zoneNameAr:   plan.ok ? (plan.zoneNameAr || '') : '',
