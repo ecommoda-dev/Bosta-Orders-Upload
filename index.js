@@ -1,8 +1,11 @@
 // ══════════════════════════════════════════════════════════════
 // EcomModa — Bosta-Orders-Upload (v2.0.0)
 // skills: worker-builder v4.5.0 · html-builder v7.2.0 · constants v6.4.0 ·
-//         bosta-api-helper v5.0.0 · shopify-graphql-helper v2.2.0 ·
-//         order-lifecycle v1.18.0 — 14-12-2026
+//         bosta-api-helper v5.0.0 (§REUPLOAD على v7.1.0) · shopify-graphql-helper v2.2.0 ·
+//         order-lifecycle v1.19.0 — 23-12-2026
+// v2.38.0 (23-12-2026) — تاب «إعادة رفع»: `reupload_lookup` (قراءة) و`reupload` (إلغاء الشحنة القديمة ثم
+//   رفع الجديدة). الإلغاء في آخر لحظة قبل أول طلب إنشاء (`env.__beforeCreate` جوّه `createDelivery`)،
+//   ومسموح بس في حالات 10 · 11 · 20. قفل `reupload_locks` على الأوردر. §REUPLOAD.
 // v2.34.3 (14-12-2026) — شكل صف `metafields_change` موحَّد (بلاغ ORDER-PRINTER-ZONE-REASSIGN-SOURCETOOL-ISSUE §7):
 //   `extra.metafieldKey = 'status_2_r_e'` (كان `custom.status_2_r_e`) + `newValue` + `workerTimestamp` في المكانين
 //   (`upload_re` و`confirm_upload` بالإكسيل). `sourceTool = 'bosta_exchange_export'` و`source` ما اتغيّروش.
@@ -183,7 +186,7 @@ const TOOL_NAME      = 'bosta_orders_upload';    // s1 — الشحن العاد
 const TOOL_NAME_RE   = 'bosta_exchange_export';  // الاسترجاع/الاستبدال — القيمة التاريخية، ٥٦٦ صف من 05-05-2026
 // تاب السجل بيقرا الاتنين — من غير ده الدمج بيقطع تاريخ الموظف نُصّين.
 const LOG_TOOLS      = [TOOL_NAME, TOOL_NAME_RE];
-const WORKER_VERSION = '2.37.0';
+const WORKER_VERSION = '2.38.0';
 const API_VERSION    = '2026-01';
 
 // ─── §CONSTANTS::jobs ───
@@ -1130,6 +1133,51 @@ async function filterGuard(env, token) {
     // الحارس استشاري — فشله مايوقفش الأداة، لكن بيتعرض
     return { checked: false, reason: e.message };
   }
+}
+
+// ─── §SHOPIFY::clearUploadMarks ───
+// مسح التاج والميتافيلد — مشترك بين `clear_upload_marks` وإعادة الرفع (v2.38.0).
+async function clearUploadMarksOnShopify(env, token, gid, job) {
+  let tagCleared = false, tagError = null;
+  try {
+    const MUT_TAG = `
+      mutation RemoveTag($id: ID!, $tags: [String!]!) {
+        tagsRemove(id: $id, tags: $tags) { node { id } userErrors { field message } }
+      }
+    `;
+    const tagData = await shopifyGQL(env, token, MUT_TAG, { id: gid, tags: [job.tag] }, 'tagsRemove');
+    const tagRes  = tagData.data?.tagsRemove;
+    const tagErrs = tagRes?.userErrors || [];
+    if (tagErrs.length) throw new Error(tagErrs.map(e => e.message).join(' | '));
+    if (!tagRes?.node?.id) throw new Error('شوبيفاي ما أكدتش مسح التاج');
+    tagCleared = true;
+  } catch (e) { tagError = e.message; }
+
+  // ⚠️ ميوتيشن منفصلة عمدًا عن أي `metafieldsSet` — مسح ممنوع يتحط
+  // `value: ''` جوّه نداء بيكتب قيم حقيقية (`shopify-graphql-helper`
+  // Step 6): بند مرفوض واحد بيسقّط النداء كله.
+  let mfCleared = false, mfError = null;
+  try {
+    const MUT_MF = `
+      mutation DeleteMf($metafields: [MetafieldIdentifierInput!]!) {
+        metafieldsDelete(metafields: $metafields) {
+          deletedMetafields { key namespace ownerId }
+          userErrors { field message }
+        }
+      }
+    `;
+    const mfData = await shopifyGQL(env, token, MUT_MF, {
+      metafields: [{ ownerId: gid, namespace: 'custom', key: job.trackingMf.key }],
+    }, 'metafieldsDelete');
+    const mfRes  = mfData.data?.metafieldsDelete;
+    const mfErrs = mfRes?.userErrors || [];
+    if (mfErrs.length) throw new Error(mfErrs.map(e => e.message).join(' | '));
+    const deleted = mfRes?.deletedMetafields || [];
+    const confirmed = deleted.some(d => d.key === job.trackingMf.key && d.ownerId === gid);
+    if (!confirmed) throw new Error(`شوبيفاي ما أكدتش مسح custom.${job.trackingMf.key}`);
+    mfCleared = true;
+  } catch (e) { mfError = e.message; }
+  return { tagCleared, tagError, mfCleared, mfError };
 }
 
 // ─── §SHOPIFY::writeBackToShopify ───
@@ -3146,6 +3194,9 @@ function coverageProblems(plan, override) {
 // التوثيق بيقول 200 والتجربة الحية رجّعت 201؛ التحقق برقم صريح معناه شحنة
 // اترفعت فعلًا واتحسبت فشل، والموظف يعيد الرفع → شحنة مكررة بفلوس حقيقية.
 async function createDelivery(env, payload, documented) {
+  // 🔴 إعادة الرفع (v2.38.0 · §REUPLOAD::cancelHook): إلغاء الشحنة القديمة في آخر لحظة —
+  //    بعد كل تحقق وتجهيز الصور وقبل أول طلب إنشاء. الخطأ منه بيطلع قبل أي `fetch`.
+  if (env.__beforeCreate) await env.__beforeCreate();
   const url = documented ? `${BOSTA_BASE}/deliveries?apiVersion=1` : `${BOSTA_BASE}/deliveries`;
   let resp, text;
   try {
@@ -3970,8 +4021,8 @@ async function logRow(env, row, employee, job = S1_JOB) {
       orderName: row.orderNumber,
       // نص السجل بياخد الاتنين — التفرقة عايشة في `extra`, والصف المكتوب
       // لازم يفضل مقروء لوحده من غير ما حد يفتح الـ JSON.
-      notes:     row.error || [...row.warnings, ...(row.advisories || [])].join(' · ')
-                 || `رقم التتبع ${row.trackingNumber || '—'}`,
+      notes:     reupNotePrefix(row) + (row.error || [...row.warnings, ...(row.advisories || [])].join(' · ')
+                 || `رقم التتبع ${row.trackingNumber || '—'}`),
       extra: {
         jobType:         job.jobType,
         result:          row.status,
@@ -4005,6 +4056,7 @@ async function logRow(env, row, employee, job = S1_JOB) {
         //    بيعدّ القص والتعديل اليدوي معاها.
         warnings:        row.warnings,
         advisories:      row.advisories || [],
+        reupload:        row.reupload || undefined,   // v2.38.0 — { replaced, orphaned, unknownState }
       },
     });
   } catch (e) {
@@ -4620,6 +4672,106 @@ async function uploadOneRE(env, token, order, catalog, job, override) {
   return row;
 }
 
+// ─── §RE-UPLOAD::buildReLogRow ───
+// صف السجل لرفع R/E — مشترك بين `upload_re` وإعادة الرفع (v2.38.0).
+const reupNotePrefix = (r) => (r.reupload
+  ? (r.reupload.replaced.length ? `إعادة رفع (بدل ${r.reupload.replaced.join(' · ')}) · ` : 'إعادة رفع · ')
+  : '');
+
+function buildReLogRow(r, order, job, employee, now) {
+  const type = r.status === 'error' ? job.uploadFailType
+             : r.shopifyWriteFailed ? job.writeFailType
+             : job.uploadedType;
+  return {
+    timestamp: now,
+    tool: job.tool,
+    type,
+    employee,
+    orderId: order.id,
+    orderName: order.name,
+    // 🔴 `valueAfter` بيتقرا من **`r.s2Written`** مش من `job.uploadStatus`:
+    //    الأول حقيقة مؤكَّدة من شوبيفاي، والتاني نيّة. الصف اللي شحنته
+    //    نجحت وكتابته فشلت بيفضل `before == after` — وده الصح، الحالة
+    //    فعلًا مكانها. وفي الاستبدال (`uploadStatus = null`) القيمتين
+    //    بيفضلوا متساويين دايمًا: مفيش نقلة بتحصل في الرفع أصلًا.
+    valueBefore: order.s2Status || job.expectedStatus,
+    valueAfter:  r.s2Written ? job.uploadStatus : (order.s2Status || job.expectedStatus),
+    notes: reupNotePrefix(r) + (r.status === 'error'
+      ? `فشل رفع ${job.label} على بوسطة — ${r.error}`
+      : (() => {
+          const notes = [...(r.warnings || []), ...(r.advisories || [])];
+          return `رفع ${job.label} على بوسطة · تتبع ${r.trackingNumber || '—'}`
+               + (notes.length ? ` · ${notes.join(' · ')}` : '');
+        })()),
+    extra: {
+      jobType: job.jobType,
+      result: r.status,
+      // نقلة الحالة كأثر خارجي منفصل عن الشحنة — القياس بيفرّق بين
+      // «الشحنة اتعملت» و«الأوردر اتحرك».
+      s2_status_written: !!r.s2Written,
+      s2_status_after: r.s2Written ? job.uploadStatus : null,
+      tracking_number: r.trackingNumber,
+      bosta_id: r.bostaId,
+      uniqueBusinessReference: r.uref,
+      businessReference: order.name,
+      contract_used: r.contractUsed,
+      // 🔴 الزون والمحافظة على نفس العقد — الدرجة هي اللي بتفرّق (8.10.4)
+      address_degree: r.addressDegree,
+      city_sent: r.citySent,
+      city_auto: r.cityAuto,
+      // القياس اللي بيقول أنهي مدن تستاهل صف في جدول المحافظات بدل
+      // تدخّل يدوي كل مرة.
+      city_overridden: !!r.cityOverridden,
+      province_sync: r.provinceSync || null,
+      customer_address_sync: r.customerAddressSync || null,
+      // 🖼️ الاسترجاع والاستبدال: `proof` (صورة الراجع اتبعتت) · `both` (احتياطي 2150 على CRP) · `none` (من غير صورة راجع)
+      proof_image: r.proofImage || null,
+      // نفس حقول §UPLOAD::logRow بالحرف — الوضعين بيتقروا مع بعض
+      district_overridden: !!r.districtOverridden,
+      degree_forced: r.degreeForced,
+      district_sent: r.districtSent,
+      zone_sent: r.zoneSent || null,
+      zone_rule: r.zoneRule || null,
+      codSent: r.codSent,
+      codClipped: r.codClipped,
+      codRemainder: r.codRemainder,
+      cycleName: order.cycleName || null,
+      actions: r.actions,
+      // 🔴 نفس تقسيم §UPLOAD::logRow (v2.7.0) — `warnings` محتاجة
+      //    تدخّل، و`advisories` ملحوظة على عملية تمّت (القص · تعديل
+      //    المدينة · نزول الدرجة).
+      warnings: r.warnings,
+      advisories: r.advisories || [],
+      error: r.error,
+      reupload: r.reupload || undefined,   // v2.38.0
+    },
+  };
+}
+
+// ─── §RE-UPLOAD::buildS2ChangeRow ───
+// صف `metafields_change` — بس لما الحالة **اتغيّرت** فعلًا (إعادة رفع استرجاع
+// من `In-Return` بتكتب نفس القيمة، فمفيش نقلة تتسجّل).
+function buildS2ChangeRow(r, order, job, employee, now) {
+  if (!r.s2Written) return null;
+  const before = order.s2Status || job.expectedStatus;
+  if (before === job.uploadStatus) return null;
+  return {
+    timestamp: now, tool: 'metafields_change', type: 'update', employee,
+    orderId: order.id, orderName: order.name,
+    valueBefore: before,
+    valueAfter: job.uploadStatus,
+    notes: `status_2_r_e: ${before} → ${job.uploadStatus} (via ${job.tool} · ${job.uploadedType})`,
+    extra: {
+      // v2.34.3 (14-12-2026): `metafieldKey` بدون `custom.` + `newValue` + `workerTimestamp` — نفس شكل `order_status`
+      // (Rule 9 · order-lifecycle v1.18.0). قبل كده كان `custom.status_2_r_e` ومن غير `newValue`.
+      metafieldKey: 'status_2_r_e', newValue: job.uploadStatus, workerTimestamp: new Date().toISOString(),
+      sourceTool: job.tool,
+      jobType: job.jobType, source: 'upload_re',
+      tracking_number: r.trackingNumber,
+    },
+  };
+}
+
 // ─── §RE-UPLOAD::runUploadBatch ───
 // توازي متحفّظ — بوسطة مابتنشرش حدود استهلاك في أي مصدر رسمي، فالرقم بيتقاس
 // مش بيتخمّن.
@@ -4866,10 +5018,569 @@ function withViaExtra(db, extra) {
 }
 
 // ══════════════════════════════════════════════════════════════
+// §REUPLOAD — إعادة رفع أوردر: إلغاء الشحنة القديمة ثم رفع الجديدة (v2.38.0)
+//
+// 🔴 القاعدة الحاكمة: **كل شك = منع**. الإلغاء بيحصل بعد كل تحقق وتجهيز صور
+//    الشحنة الجديدة وقبل أول طلب إنشاء مباشرةً (`env.__beforeCreate`)، وأي حاجة
+//    مش مفهومة (شكل رد · حالة · نوع) بتوقف الأمر كله قبل الإلغاء.
+// ══════════════════════════════════════════════════════════════
+
+// ─── §REUPLOAD::states ───
+// من `state.code` بس — `state.value` بيقول Delivered للـ 46 كمان.
+const BOSTA_STATE_LABEL = {
+  10: 'Pickup requested', 11: 'Waiting for route', 20: 'Route Assigned',
+  21: 'Picked up from business', 22: 'Picking up from consignee', 23: 'Picked up from consignee',
+  24: 'Received at warehouse', 25: 'Fulfilled', 30: 'In transit between Hubs', 40: 'Picking up',
+  41: 'Picked up', 45: 'Delivered', 46: 'Returned to business', 47: 'Exception', 48: 'Terminated',
+  49: 'Canceled', 60: 'Returned to stock', 100: 'Lost', 101: 'Damaged', 102: 'Investigation',
+  103: 'Awaiting your action', 104: 'Archived', 105: 'On hold',
+};
+// 🔴 الإلغاء مسموح **بس** قبل ما المندوب يستلم. أي حالة تانية — حتى المجهولة — «ماشية» = منع.
+const REUP_CANCELLABLE_STATES = new Set([10, 11, 20]);
+const REUP_DONE_STATES = new Set([45, 46]);
+const REUP_GONE_STATES = new Set([48, 49]);
+// الحالات المسموح إعادة الرفع منها (موافقة أحمد)
+const REUP_S1_ALLOWED = new Set([S1_CONFIRMED, S1_CONFIRMED_EDIT, 'Ready']);
+const REUP_S2_TARGET = {
+  'Confirmed + RETURN':   JOB_RETURN,
+  'In-Return':            JOB_RETURN,
+  'Confirmed + EXCHANGE': JOB_EXCHANGE,
+  'Ready':                JOB_EXCHANGE,
+};
+const REUP_LOCK_TTL_MS = 120000;
+const REUP_JOB_LABEL = { [JOB_S1]: 'شحن عادي', [JOB_RETURN]: 'استرجاع', [JOB_EXCHANGE]: 'استبدال', '?': 'نوع غير معروف' };
+
+// ─── §REUPLOAD::input ───
+const reupLatinDigits = (s) => String(s ?? '')
+  .replace(/[٠-٩]/g, (d) => String(d.charCodeAt(0) - 0x0660))
+  .replace(/[۰-۹]/g, (d) => String(d.charCodeAt(0) - 0x06F0));
+
+function parseReupQuery(method, value) {
+  const v = reupLatinDigits(cleanText(value)).replace(/^#/, '').replace(/\s+/g, '');
+  if (method === 'awb') {
+    if (!/^\d{8,13}$/.test(v)) return { error: 'رقم البوليصة لازم يكون أرقام بس (من ٨ لـ ١٣ رقم)' };
+    return { method: 'awb', value: v };
+  }
+  if (method === 'order') {
+    if (!/^\d{1,7}$/.test(v)) return { error: 'رقم الأوردر لازم يكون أرقام بس (لحد ٧ أرقام)' };
+    return { method: 'order', value: v };
+  }
+  return { error: 'طريقة البحث لازم تكون awb أو order' };
+}
+
+const reupRefNum = (ref) => reupLatinDigits(cleanText(ref)).replace(/^#/, '');
+
+// ─── §REUPLOAD::bostaSearch ───
+// 🔴 فشل البحث **يرمي** — «مفيش شحنات» هنا معناها «ارفع من غير إلغاء»، فأي شكل رد
+//    مش معروف لازم يبقى خطأ مش قايمة فاضية.
+async function reupBostaSearch(env, body) {
+  let resp, text;
+  try {
+    resp = await fetch(`${BOSTA_BASE}/deliveries/search`, {
+      method: 'POST', headers: bostaHeaders(env), body: JSON.stringify(body),
+    });
+    text = await resp.text();
+  } catch (e) {
+    throw new Error(`بوسطة: فشل الاتصال أثناء البحث — ${e.message}`);
+  }
+  if (!resp.ok) throw new Error(`بوسطة رجّعت HTTP ${resp.status} على البحث: ${String(text).slice(0, 180)}`);
+  let data;
+  try { data = JSON.parse(text); }
+  catch { throw new Error(`رد بحث بوسطة مش JSON صالح: ${String(text).slice(0, 180)}`); }
+  if (data?.success === false) throw new Error(`بوسطة رفضت البحث: ${data?.message || 'بلا سبب'}`);
+  const list = Array.isArray(data?.data?.deliveries) ? data.data.deliveries
+    : Array.isArray(data?.data) ? data.data
+    : Array.isArray(data?.deliveries) ? data.deliveries
+    : data?.trackingNumber ? [data] : null;
+  if (!list) throw new Error('بوسطة رجّعت شكل رد غير معروف في البحث — العملية اتوقفت');
+  return list;
+}
+
+// ─── §REUPLOAD::shipment ───
+// الفلترة على `type.code`. النوع `20` (RTO) نفس الشحنة بعد ما بوسطة قررت ترجّعها —
+// أصلها في `oldType`. أي نوع مش مفهوم = `'?'`: يمنع، وعمره ما يتلغي.
+function reupShipmentJob(d) {
+  const code = Number(d?.type?.code);
+  // ⚠️ `type` ممكن يرجع نص (`Bosta-Orders-Returned-Scanner` بيقرا `d.type?.value || d.type`)
+  const text = cleanText(d?.type?.value || (typeof d?.type === 'string' ? d.type : '')).replace(/_/g, ' ').toLowerCase();
+  if (code === 10 || (!code && text === 'send')) return JOB_S1;
+  if (code === 25 || (!code && text === 'customer return pickup')) return JOB_RETURN;
+  if (code === 30 || (!code && text === 'exchange')) return JOB_EXCHANGE;
+  if (code === 20 || (!code && (text === 'return to origin' || text === 'rto'))) {
+    const old = cleanText(d?.oldType || d?.type_before).toUpperCase();
+    if (old === 'SEND') return JOB_S1;
+    if (old === 'EXCHANGE') return JOB_EXCHANGE;
+    const uref = cleanText(d?.uniqueBusinessReference);
+    if (/-EX\d/i.test(uref)) return JOB_EXCHANGE;
+    if (/-R\d/i.test(uref)) return JOB_RETURN;
+  }
+  return '?';
+}
+
+function reupShipment(d) {
+  const stateCode = Number(d?.state?.code);
+  const typeCode = Number(d?.type?.code) || null;
+  let cls = REUP_GONE_STATES.has(stateCode) ? 'gone'
+    : REUP_CANCELLABLE_STATES.has(stateCode) ? 'cancellable'
+    : REUP_DONE_STATES.has(stateCode) ? 'done' : 'inflight';
+  const typeText = cleanText(d?.type?.value || (typeof d?.type === 'string' ? d.type : '')).replace(/_/g, ' ').toLowerCase();
+  if ((typeCode === 20 || typeText === 'return to origin' || typeText === 'rto') && cls === 'cancellable') cls = 'inflight';
+  return {
+    trackingNumber: cleanText(d?.trackingNumber),
+    jobType: reupShipmentJob(d),
+    typeCode,
+    typeLabel: cleanText(d?.type?.value || (typeof d?.type === 'string' ? d.type : '')) || null,
+    stateCode: Number.isFinite(stateCode) ? stateCode : null,
+    stateLabel: BOSTA_STATE_LABEL[stateCode] || cleanText(d?.state?.value) || '—',
+    createdAt: d?.createdAt || d?.creationTimestamp || null,
+    cod: d?.cod ?? null,
+    uref: cleanText(d?.uniqueBusinessReference) || null,
+    businessReference: cleanText(d?.businessReference) || null,
+    cls,
+  };
+}
+
+// ─── §REUPLOAD::shopify ───
+async function reupFindOrderGid(env, token, name) {
+  const data = await shopifyGQL(env, token,
+    `query ReupFindOrder($q: String!) { orders(first: 5, query: $q) { nodes { id name } } }`,
+    { q: `name:${name}` }, 'reupFindOrder');
+  // 🔴 بحث الاسم ممكن يرجّع أوردر **مقارب** — المطابقة التامة بس
+  const hit = (data.data?.orders?.nodes || []).find((o) => cleanText(o?.name) === name);
+  return hit?.id || null;
+}
+
+async function reupReadOrder(env, token, gid) {
+  const data = await shopifyGQL(env, token, `
+    query ReupOrder($ids: [ID!]!) {
+      nodes(ids: $ids) {
+        ... on Order {
+          ${ORDER_FIELDS}
+          cancelledAt
+          s2Status:  metafield(namespace: "custom", key: "status_2_r_e")             { value }
+          mfTrackS2: metafield(namespace: "custom", key: "bosta_tracking_number_s2") { value }
+        }
+      }
+    }`, { ids: [gid] }, 'reupReadOrder');
+  return (data.data?.nodes || []).find(Boolean) || null;
+}
+
+// ─── §REUPLOAD::history ───
+// دليل رفع سابق من سجل الأداة — بيفضل بعد مسح التاج/الميتافيلد (رفع جديد فشل بعد الإلغاء).
+const REUP_HISTORY_TYPES = [
+  'uploaded', 'shopify_write_failed', 's1_cancelled', 's1_marks_cleared',
+  'upload_re_return', 'upload_re_exchange', 're_shopify_write_failed', 're_cancelled', 're_marks_cleared',
+];
+async function reupHistoryCount(db, job, orderName) {
+  const marks = REUP_HISTORY_TYPES.map(() => '?').join(', ');
+  const res = await db.prepare(
+    `SELECT COUNT(*) AS n FROM logs WHERE tool = ? AND order_name = ? AND type IN (${marks})`)
+    .bind(job.tool, orderName, ...REUP_HISTORY_TYPES).first();
+  return Number(res?.n || 0);
+}
+
+// ─── §REUPLOAD::lookup ───
+// قراءة فقط (شوبيفاي · بوسطة · D1) — مفيش ولا كتابة. `reupload` بيعيده كامل
+// قبل أي فعل، فالقرار مابيتاخدش من نسخة الشاشة.
+async function reupLookup(env, token, catalog, query) {
+  let orderNum = query.value;
+  let scanned = null;
+
+  if (query.method === 'awb') {
+    scanned = query.value;
+    const hit = await reupBostaSearch(env, { trackingNumbers: [scanned], limit: 5 });
+    const d = hit.find((x) => cleanText(x?.trackingNumber) === scanned);
+    if (!d) {
+      return { ok: false, code: 'AWB_NOT_FOUND',
+        error: `البوليصة ${scanned} مش موجودة عند بوسطة — ممكن تكون اتلغت (الشحنة الملغية بتختفي). ابحث برقم الأوردر.` };
+    }
+    const ref = reupRefNum(d.businessReference);
+    if (!/^\d{1,7}$/.test(ref)) {
+      return { ok: false, code: 'AWB_NO_ORDER',
+        error: `البوليصة ${scanned} مالهاش رقم أوردر مقروء (المرجع: "${d.businessReference || '—'}") — ابحث برقم الأوردر.` };
+    }
+    orderNum = ref;
+  }
+
+  const name = `#${orderNum}`;
+  const gid = await reupFindOrderGid(env, token, name);
+  if (!gid) return { ok: false, code: 'ORDER_NOT_FOUND', error: `مفيش أوردر ${name} على شوبيفاي` };
+  const order = await reupReadOrder(env, token, gid);
+  if (!order) return { ok: false, code: 'ORDER_NOT_READABLE', error: `معرفناش نقرا الأوردر ${name} من شوبيفاي` };
+
+  const trackS1 = previousTrackingS1(order);
+  const trackS2 = cleanText(order?.mfTrackS2?.value) || null;
+
+  // ─── كل شحنات الأوردر على بوسطة ───
+  // 🔴 الرد بيتفلتر على المرجع **عندنا** — لو بوسطة تجاهلت الفلتر ورجّعت شحنات
+  //    أوردرات تانية، مستحيل تدخل قايمة الإلغاء.
+  const seen = new Map();
+  const byRef = await reupBostaSearch(env, { businessReference: `${name},${orderNum}`, limit: 50 });
+  for (const d of byRef) {
+    if (reupRefNum(d?.businessReference) !== orderNum) continue;
+    const s = reupShipment(d);
+    if (s.trackingNumber) seen.set(s.trackingNumber, s);
+  }
+  const extraTns = [...new Set([trackS1, trackS2, scanned].filter((t) => t && /^\d+$/.test(t) && !seen.has(t)))];
+  const warnings = [];
+  if (extraTns.length) {
+    const byTn = await reupBostaSearch(env, { trackingNumbers: extraTns, limit: extraTns.length });
+    for (const d of byTn) {
+      const s = reupShipment(d);
+      if (!extraTns.includes(s.trackingNumber)) continue;
+      const ref = reupRefNum(d?.businessReference);
+      if (ref && ref !== orderNum) {
+        warnings.push(`رقم التتبع ${s.trackingNumber} المكتوب على الأوردر مربوط عند بوسطة بأوردر تاني (${d.businessReference}) — اتساب زي ما هو`);
+        continue;
+      }
+      seen.set(s.trackingNumber, s);
+    }
+  }
+  const shipments = [...seen.values()]
+    .sort((a, b) => (Date.parse(b.createdAt) || 0) - (Date.parse(a.createdAt) || 0));
+
+  const s1 = cleanText(order.mfStatus?.value);
+  const s2 = cleanText(order.s2Status?.value);
+  const courier = cleanText(order.mfCourier?.value);
+  const zone = cleanText(order.mfZone?.value);
+  const jobType = (s2 && REUP_S2_TARGET[s2]) ? REUP_S2_TARGET[s2]
+    : REUP_S1_ALLOWED.has(s1) ? JOB_S1 : null;
+
+  const out = {
+    ok: true,
+    query: { method: query.method, value: query.value },
+    orderName: order.name,
+    order: {
+      id: String(order.legacyResourceId || String(order.id).split('/').pop()), gid: order.id,
+      createdAt: order.createdAt, s1, s2, zone, courier,
+      customer: cleanText(order.shippingAddress?.name), phone: cleanText(order.shippingAddress?.phone),
+      cancelledAt: order.cancelledAt || null, trackingS1: trackS1, trackingS2: trackS2,
+    },
+    jobType, jobLabel: jobType ? REUP_JOB_LABEL[jobType] : null,
+    scanned, shipments, cancel: [], blocked: null, warnings, shopifyTracking: null, row: null,
+  };
+  const block = (code, message) => { if (!out.blocked) out.blocked = { code, message }; };
+
+  if (order.cancelledAt) block('ORDER_CANCELLED', `الأوردر ${order.name} ملغي على شوبيفاي — مفيش إعادة رفع`);
+
+  if (!jobType) {
+    block('STATUS_NOT_ALLOWED',
+      `حالة الأوردر (STATUS: ${s1 || '—'} · [S-2]: ${s2 || '—'}) مش من الحالات اللي ينفع تتعاد — ` +
+      'المسموح: شحن عادي Confirmed / Confirmed + Edit / Ready · استرجاع Confirmed + RETURN / In-Return · ' +
+      'استبدال Confirmed + EXCHANGE / Ready');
+    out.shipments.forEach((s) => { s.role = 'other'; });
+    return { ...out, _raw: { order, reOrder: null, analysis: null } };
+  }
+
+  const job = getJob(jobType);
+  const family = jobType === JOB_S1 ? new Set([JOB_S1]) : RE_JOBS;
+  out.shopifyTracking = jobType === JOB_S1 ? trackS1 : trackS2;
+
+  // ─── R/E: الدورة المفتوحة من نفس قراءة الرفع ───
+  let reOrder = null, analysis = null, cycleStart = null, cycleNum = 0;
+  if (jobType !== JOB_S1) {
+    const [details] = await fetchNodesWithCostFallback(env, token, buildReDetailsQuery(), [gid], 'reupReDetails');
+    if (!details) return { ok: false, code: 'ORDER_NOT_READABLE', error: `معرفناش نقرا دورة ${name} من شوبيفاي` };
+    analysis = analyzeReturnCycles(details, jobType);
+    reOrder = { ...details, currentCycle: analysis.current, outgoingItems: analysis.outgoing.items,
+      cycleName: analysis.info.currentCycleName };
+    cycleStart = Date.parse(analysis.current?.createdAt) || null;
+    cycleNum = Number(cleanText(analysis.current?.name).match(/-R(\d+)$/i)?.[1] || 0);
+    if (analysis.info.blocked) {
+      block(analysis.info.blockReason.code, analysis.info.blockReason.action);
+    }
+    if (courier.toLowerCase() !== COURIER_VALUE.toLowerCase()) {
+      block('COURIER_NOT_BOSTA', `الكوريَر على الأوردر "${courier || '(فاضي)'}" مش ${COURIER_VALUE} — إعادة رفع الاسترجاع/الاستبدال متمنوعة`);
+    }
+    if (s2 === 'In-Return' && (analysis.current?.exchangeLineItems?.edges || []).length) {
+      block('TYPE_MISMATCH', 'الدورة المفتوحة فيها قطع استبدال والـ [S-2] بيقول In-Return — ده رجوع قديم بعد استبدال، مش استرجاع يترفع. راجع مع خدمة العملاء.');
+    }
+    analysis.info.warnings.forEach((w) => warnings.push(`${w.code}: ${w.action}`));
+  } else {
+    if (courier && courier.toLowerCase() !== COURIER_VALUE.toLowerCase()) {
+      warnings.push(`الكوريَر الحالي على الأوردر "${courier}" — الرفع هيغيّره لـ ${COURIER_VALUE}`);
+    }
+    if (zone && zone !== ZONE_VALUE) {
+      warnings.push(`الزون الحالي "${zone}" مش ${ZONE_VALUE} — راجع إن الأوردر فعلًا رايح مع بوسطة`);
+    }
+  }
+
+  // ─── تصنيف كل شحنة ───
+  for (const s of out.shipments) {
+    const inFamily = family.has(s.jobType) || s.jobType === '?';
+    if (!inFamily) { s.role = 'other'; continue; }
+    if (s.cls === 'gone') { s.role = 'gone'; continue; }
+    if (s.cls === 'cancellable') {
+      if (s.jobType === '?') {
+        s.role = 'block';
+        block('UNKNOWN_TYPE', `الشحنة ${s.trackingNumber} نوعها مش معروف — راجع داشبورد بوسطة قبل إعادة الرفع`);
+        continue;
+      }
+      s.role = 'cancel';
+      continue;
+    }
+    // شحنة خلصت من دورة أقدم من الدورة المفتوحة = تاريخ، مش مانع
+    const created = Date.parse(s.createdAt) || null;
+    // الأقدم = اتعملت قبل الدورة المفتوحة، أو مرجعها لدورة برقم أصغر (`-R1` والمفتوحة R2)
+    const urefNum = Number(cleanText(s.uref).match(/-(?:R|EX)(\d+)/i)?.[1] || 0);
+    const older = (cycleStart && created && created < cycleStart) || (urefNum && cycleNum && urefNum < cycleNum);
+    if (s.cls === 'done' && jobType !== JOB_S1 && older) {
+      s.role = 'history';
+      continue;
+    }
+    s.role = 'block';
+    if (s.cls === 'done') {
+      block(s.stateCode === 45 ? 'DELIVERED' : 'RETURNED_TO_BUSINESS',
+        s.stateCode === 45
+          ? `الشحنة ${s.trackingNumber} اتسلّمت للعميل — مفيش إعادة رفع`
+          : `الشحنة ${s.trackingNumber} رجعت للمخزن — إعادة الإرسال مش متاحة من هنا`);
+    } else {
+      block('IN_PROGRESS',
+        `الشحنة ${s.trackingNumber} (${s.stateLabel}) المندوب استلمها أو ماشية — ممنوع تتلغي أو تتعاد. تواصل مع بوسطة لو محتاج.`);
+    }
+  }
+  out.cancel = out.shipments.filter((s) => s.role === 'cancel').map((s) => s.trackingNumber);
+
+  if (scanned) {
+    const sc = out.shipments.find((s) => s.trackingNumber === scanned);
+    if (sc && sc.role === 'other') {
+      block('SCANNED_OTHER',
+        `البوليصة ${scanned} لشحنة ${REUP_JOB_LABEL[sc.jobType]} — ومش هي الشحنة اللي الأوردر مستني رفعها دلوقتي (${job.isRE ? REUP_JOB_LABEL[jobType] : 'شحن عادي'}). راجع رقم الأوردر أو ابحث بيه.`);
+    } else if (sc && sc.role === 'history') {
+      warnings.push(`البوليصة ${scanned} لدورة قديمة خلصت — اللي هيترفع هو الدورة المفتوحة دلوقتي`);
+    }
+  }
+
+  // ─── دليل رفع سابق ───
+  const tags = Array.isArray(order.tags) ? order.tags : [];
+  const hasMarks = jobType === JOB_S1
+    ? !!(trackS1 || tags.includes(job.tag))
+    : !!(trackS2 || tags.includes(job.tag));
+  const evidence = out.shipments.some((s) => s.role !== 'other')
+    || hasMarks
+    || (await reupHistoryCount(env.DB, job, order.name)) > 0;
+  if (!evidence) {
+    block('NEVER_UPLOADED',
+      `الأوردر ${order.name} ما اترفعش على بوسطة قبل كده (${REUP_JOB_LABEL[jobType]}) — ارفعه من تاب «جاهز للرفع»`);
+  }
+
+  // ─── بيانات الشحنة الجديدة (نفس صف الجدول) ───
+  if (catalog) {
+    out.row = jobType === JOB_S1
+      ? buildRow(order, catalog)
+      : buildReRow(reOrder, catalog, job, analysis);
+  }
+
+  return { ...out, _raw: { order, reOrder, analysis } };
+}
+
+// ─── §REUPLOAD::lock ───
+// قفل على الأوردر وقت إعادة الرفع — ضغطتين أو موظفين مايعملوش شحنتين.
+async function reupAcquireLock(db, orderGid, employee) {
+  await db.prepare(`CREATE TABLE IF NOT EXISTS reupload_locks (
+    order_id TEXT PRIMARY KEY, employee TEXT, expires_at INTEGER NOT NULL
+  )`).run();
+  const now = Date.now();
+  await db.prepare('DELETE FROM reupload_locks WHERE order_id = ? AND expires_at < ?').bind(orderGid, now).run();
+  const res = await db.prepare('INSERT OR IGNORE INTO reupload_locks (order_id, employee, expires_at) VALUES (?, ?, ?)')
+    .bind(orderGid, employee, now + REUP_LOCK_TTL_MS).run();
+  return res?.meta?.changes === 1;
+}
+async function reupReleaseLock(db, orderGid) {
+  try { await db.prepare('DELETE FROM reupload_locks WHERE order_id = ?').bind(orderGid).run(); }
+  catch (e) { /* القفل ليه TTL — بيفك لوحده */ }
+}
+
+// ─── §REUPLOAD::cancelHook ───
+// بيتنده من `createDelivery` قبل أول طلب إنشاء بس. أي إلغاء ما تمّش = رمي خطأ =
+// مفيش إنشاء. والنتيجة بتتحفظ عشان لو `createDelivery` اتنده تاني (2150 · نزول
+// الدرجة · مرجع جديد) مايحصلش إلغاء تاني.
+function reupCancelHook(env, tns, onCancel) {
+  const state = { attempted: false, passed: false, cancelled: [], gone: [], error: null };
+  const hook = async () => {
+    if (state.passed) return;
+    if (state.error) throw state.error;
+    state.attempted = true;
+    for (const tn of tns) {
+      const res = await terminateDelivery(env, tn);
+      if (!res.ok || res.alreadyGone) {
+        if (res.ok) state.gone.push(tn);
+        state.error = new Error(res.ok
+          ? `الشحنة ${tn} اتلغت من مكان تاني في نفس اللحظة — ما اتعملتش شحنة جديدة. ابحث عن الأوردر تاني وأكد.`
+          : `فشل إلغاء الشحنة ${tn}: ${res.message} — ما اتعملتش أي شحنة جديدة`);
+        await onCancel(tn, res);
+        throw state.error;
+      }
+      state.cancelled.push(tn);
+      await onCancel(tn, res);
+    }
+    state.passed = true;
+  };
+  return { hook, state };
+}
+
+// ─── §REUPLOAD::run ───
+async function reupRun(env, token, catalog, body) {
+  const employee = cleanText(body.employee);
+  const orderName = cleanText(body.orderName);
+  const orderNum = reupRefNum(orderName);
+  if (!employee) return { status: 400, json: { ok: false, error: 'employee مطلوب' } };
+  if (!/^\d{1,7}$/.test(orderNum)) return { status: 400, json: { ok: false, error: 'orderName مطلوب' } };
+  const job = getJob(body.jobType, { allow: ALL_JOBS });
+  if (!Array.isArray(body.expectedCancel)) return { status: 400, json: { ok: false, error: 'expectedCancel مطلوب' } };
+
+  const gid = await reupFindOrderGid(env, token, `#${orderNum}`);
+  if (!gid) return { status: 404, json: { ok: false, error: `مفيش أوردر #${orderNum} على شوبيفاي` } };
+
+  if (!(await reupAcquireLock(env.DB, gid, employee))) {
+    return { status: 409, json: { ok: false, code: 'LOCKED',
+      error: 'فيه إعادة رفع شغّالة على نفس الأوردر دلوقتي — استنى دقيقة وابحث تاني' } };
+  }
+  try {
+    const look = await reupLookup(env, token, catalog, { method: 'order', value: orderNum });
+    if (!look.ok) return { status: 409, json: { ok: false, code: look.code, error: look.error } };
+    if (look.blocked) return { status: 409, json: { ok: false, code: look.blocked.code, error: look.blocked.message } };
+    if (look.jobType !== job.jobType) {
+      return { status: 409, json: { ok: false, code: 'STATE_CHANGED', error: 'حالة الأوردر اتغيّرت — ابحث تاني وراجع قبل التأكيد' } };
+    }
+    const expected = body.expectedCancel.map(cleanText).filter(Boolean).sort();
+    const actual = [...look.cancel].sort();
+    if (JSON.stringify(expected) !== JSON.stringify(actual)) {
+      return { status: 409, json: { ok: false, code: 'SHIPMENTS_CHANGED', error: 'شحنات الأوردر على بوسطة اتغيّرت — ابحث تاني وراجع قبل التأكيد' } };
+    }
+    if ((look.shopifyTracking || null) !== (cleanText(body.expectedTracking) || null)) {
+      return { status: 409, json: { ok: false, code: 'TRACKING_CHANGED', error: 'رقم التتبع على الأوردر اتغيّر (حد تاني رفعه؟) — ابحث تاني' } };
+    }
+    return { status: 200, json: await reupExecute(env, token, catalog, job, employee, look, body.override || null) };
+  } finally {
+    await reupReleaseLock(env.DB, gid);
+  }
+}
+
+async function reupExecute(env, token, catalog, job, employee, look, override) {
+  const { order, reOrder } = look._raw;
+  // شحنة دورة أقدم لسه ماسكة المرجع الفريد = نفس حالة «الدورة اتفتحت تاني»
+  // (§RE-UPLOAD::reopenedCycleRef) — حتى لو علامة الرفع اتمسحت من محاولة سابقة.
+  const target = !job.isRE ? order
+    : look.shipments.some((s) => s.role === 'history')
+      ? { ...reOrder, tags: [...(reOrder.tags || []), job.tag] }
+      : reOrder;
+  const orderName = order.name;
+  const logOrderId = job.isRE ? order.id : String(order.legacyResourceId || String(order.id).split('/').pop());
+  let logged = true, logError = null;
+  const safe = async (fn) => {
+    try { await fn(); } catch (e) { logged = false; logError = e.message; }
+  };
+  const logCancel = (tn, res) => safe(() => writeLog(env.DB, {
+    tool: job.tool, type: CANCEL_TYPE_BY_JOB[job.jobType], employee, orderId: logOrderId, orderName,
+    notes: res.ok
+      ? (res.alreadyGone ? `إعادة رفع — الشحنة ${tn} كانت ملغية خلاص` : `إعادة رفع — إلغاء الشحنة ${tn}`)
+      : `إعادة رفع — فشل إلغاء الشحنة ${tn}: ${res.message}`,
+    extra: { jobType: job.jobType, trackingNumber: tn, reupload: true,
+      result: res.ok ? (res.alreadyGone ? 'already' : 'success') : 'error',
+      status: res.status, errorCode: res.errorCode || null, message: res.message || null },
+  }));
+
+  const { hook, state } = reupCancelHook(env, look.cancel, logCancel);
+  const rEnv = { ...env, __beforeCreate: hook };
+
+  let row;
+  try {
+    row = job.isRE
+      ? await uploadOneRE(rEnv, token, target, catalog, job, override)
+      : await uploadOne(rEnv, token, target, catalog, override);
+  } catch (e) {
+    row = { orderId: logOrderId, orderNumber: orderName, status: 'error', error: e.message,
+      actions: [], warnings: [], advisories: [], trackingNumber: null, logged: true };
+  }
+  row.warnings = row.warnings || [];
+  row.advisories = row.advisories || [];
+  row.actions = row.actions || [];
+
+  let orphaned = false, unknownState = false;
+
+  // 🔴 طلب الإنشاء اتبعت وما رجعش رقم تتبع — الشحنة ممكن تكون اتعملت فعلًا (انقطاع
+  //    بعد الإرسال). نتأكد من بوسطة قبل ما نقول «الأوردر من غير شحنة».
+  if (state.passed && !row.trackingNumber) {
+    try {
+      const known = new Set(look.shipments.map((s) => s.trackingNumber));
+      const list = await reupBostaSearch(env, { businessReference: `${orderName},${reupRefNum(orderName)}`, limit: 50 });
+      const fresh = list.filter((d) => reupRefNum(d?.businessReference) === reupRefNum(orderName))
+        .map(reupShipment)
+        .filter((s) => s.jobType === job.jobType && s.cls !== 'gone' && s.trackingNumber && !known.has(s.trackingNumber));
+      if (fresh.length === 1) {
+        const tn = fresh[0].trackingNumber;
+        row.trackingNumber = tn;
+        row.status = 'warning';
+        row.warnings.push(`رد بوسطة فشل لكن الشحنة ${tn} اتعملت فعلًا — **متعيدش الرفع**. السبب الأصلي: ${row.error || '—'}`);
+        row.error = null;
+        try {
+          row.warnings.push(...await writeBackToShopify(env, token, target, tn, row.actions, job));
+          row.s2Written = !!job.uploadStatus;
+        } catch (e) {
+          row.warnings.push(`كتابة رقم التتبع على شوبيفاي فشلت: ${e.message}`);
+          row.shopifyWriteFailed = true;
+        }
+      } else if (fresh.length > 1) {
+        unknownState = true;
+      } else if (state.cancelled.length && row.status === 'error') {
+        orphaned = true;
+      }
+    } catch (e) {
+      unknownState = true;
+      row.warnings.push(`معرفناش نتأكد من بوسطة: ${e.message}`);
+    }
+  } else if (state.attempted && !state.passed && state.cancelled.length) {
+    // فشل الإلغاء في النص — لو مفيش شحنة تانية شغّالة، الأوردر بقى من غير شحنة
+    const left = look.cancel.filter((t) => !state.cancelled.includes(t) && !state.gone.includes(t));
+    if (!left.length) orphaned = true;
+    else row.warnings.push(`لسه فيه شحنة شغّالة على بوسطة: ${left.join(' · ')}`);
+  }
+
+  if (unknownState) {
+    // ⚠️ `row.status` بيفضل زي ما هو: لو اتقلب warning هيتسجّل «uploaded» وهو مش مؤكد.
+    row.warnings.push('حالة الشحنة الجديدة على بوسطة مش مؤكدة — راجع داشبورد بوسطة برقم الأوردر **قبل** أي محاولة تانية');
+  }
+
+  // الأوردر من غير شحنة → نشيل علامة الرفع عشان إعادة المحاولة تبقى واضحة
+  if (orphaned) {
+    const c = await clearUploadMarksOnShopify(env, token, order.id, job);
+    if (!c.tagCleared || !c.mfCleared) {
+      row.warnings.push(`مسح علامة الرفع ما اكتملش (التاج ${c.tagCleared ? '✓' : `✗ ${c.tagError}`} · رقم التتبع ${c.mfCleared ? '✓' : `✗ ${c.mfError}`})`);
+    }
+    await safe(() => writeLog(env.DB, {
+      tool: job.tool, type: CLEAR_TYPE_BY_JOB[job.jobType], employee, orderId: logOrderId, orderName,
+      notes: `إعادة رفع — الشحنة القديمة اتلغت والجديدة ما اتعملتش: مسح علامة رفع ${job.label}`,
+      extra: { jobType: job.jobType, tag: job.tag, trackingKey: job.trackingMf.key, reupload: true,
+        orphaned: true, ...c },
+    }));
+  }
+
+  // ─── سجل الرفع نفسه — بنفس شكل الجدول ───
+  const reupMeta = { replaced: state.cancelled.slice(), orphaned, unknownState };
+  row.reupload = reupMeta;
+  if (job.isRE) {
+    const now = nowToSecond();
+    const logOrder = { id: order.id, name: orderName, s2Status: cleanText(order.s2Status?.value), cycleName: reOrder.cycleName };
+    await safe(() => writeLogsBatch(env.DB, [buildReLogRow(row, logOrder, job, employee, now)]));
+    const change = buildS2ChangeRow(row, logOrder, job, employee, now);
+    if (change) await safe(() => writeLogsBatch(env.DB, [change]));
+  } else {
+    await logRow(env, row, employee, job);
+    if (row.logged === false) logged = false;
+  }
+
+  return {
+    ok: true, version: WORKER_VERSION, jobType: job.jobType, orderName,
+    status: row.status, row, cancelled: state.cancelled, orphaned, unknownState, logged, logError,
+  };
+}
+
+// ══════════════════════════════════════════════════════════════
 // §HANDLER
 // ══════════════════════════════════════════════════════════════
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     // ALWAYS first: CORS preflight
     if (request.method === 'OPTIONS')
       return new Response(null, { status: 204, headers: getCORS(request) });
@@ -5453,75 +6164,7 @@ export default {
         // ⑤ السجل. `type` بيتقسم **بالأثر الخارجي** (`worker-builder` ⑭) —
         //    عشان كده رفع فاشل وكتابة رجعية فاشلة قيمتين مختلفتين: واحدة آمنة
         //    لإعادة المحاولة والتانية لأ.
-        const logRows = results.map((r, i) => {
-          const order = orders[i];
-          const type = r.status === 'error' ? job.uploadFailType
-                     : r.shopifyWriteFailed ? job.writeFailType
-                     : job.uploadedType;
-          return {
-            timestamp: now,
-            tool: job.tool,
-            type,
-            employee,
-            orderId: order.id,
-            orderName: order.name,
-            // 🔴 `valueAfter` بيتقرا من **`r.s2Written`** مش من `job.uploadStatus`:
-            //    الأول حقيقة مؤكَّدة من شوبيفاي، والتاني نيّة. الصف اللي شحنته
-            //    نجحت وكتابته فشلت بيفضل `before == after` — وده الصح، الحالة
-            //    فعلًا مكانها. وفي الاستبدال (`uploadStatus = null`) القيمتين
-            //    بيفضلوا متساويين دايمًا: مفيش نقلة بتحصل في الرفع أصلًا.
-            valueBefore: order.s2Status || job.expectedStatus,
-            valueAfter:  r.s2Written ? job.uploadStatus : (order.s2Status || job.expectedStatus),
-            notes: r.status === 'error'
-              ? `فشل رفع ${job.label} على بوسطة — ${r.error}`
-              : (() => {
-                  const notes = [...(r.warnings || []), ...(r.advisories || [])];
-                  return `رفع ${job.label} على بوسطة · تتبع ${r.trackingNumber || '—'}`
-                       + (notes.length ? ` · ${notes.join(' · ')}` : '');
-                })(),
-            extra: {
-              jobType: job.jobType,
-              result: r.status,
-              // نقلة الحالة كأثر خارجي منفصل عن الشحنة — القياس بيفرّق بين
-              // «الشحنة اتعملت» و«الأوردر اتحرك».
-              s2_status_written: !!r.s2Written,
-              s2_status_after: r.s2Written ? job.uploadStatus : null,
-              tracking_number: r.trackingNumber,
-              bosta_id: r.bostaId,
-              uniqueBusinessReference: r.uref,
-              businessReference: order.name,
-              contract_used: r.contractUsed,
-              // 🔴 الزون والمحافظة على نفس العقد — الدرجة هي اللي بتفرّق (8.10.4)
-              address_degree: r.addressDegree,
-              city_sent: r.citySent,
-              city_auto: r.cityAuto,
-              // القياس اللي بيقول أنهي مدن تستاهل صف في جدول المحافظات بدل
-              // تدخّل يدوي كل مرة.
-              city_overridden: !!r.cityOverridden,
-              province_sync: r.provinceSync || null,
-              customer_address_sync: r.customerAddressSync || null,
-              // 🖼️ الاسترجاع والاستبدال: `proof` (صورة الراجع اتبعتت) · `both` (احتياطي 2150 على CRP) · `none` (من غير صورة راجع)
-              proof_image: r.proofImage || null,
-              // نفس حقول §UPLOAD::logRow بالحرف — الوضعين بيتقروا مع بعض
-              district_overridden: !!r.districtOverridden,
-              degree_forced: r.degreeForced,
-              district_sent: r.districtSent,
-              zone_sent: r.zoneSent || null,
-              zone_rule: r.zoneRule || null,
-              codSent: r.codSent,
-              codClipped: r.codClipped,
-              codRemainder: r.codRemainder,
-              cycleName: order.cycleName || null,
-              actions: r.actions,
-              // 🔴 نفس تقسيم §UPLOAD::logRow (v2.7.0) — `warnings` محتاجة
-              //    تدخّل، و`advisories` ملحوظة على عملية تمّت (القص · تعديل
-              //    المدينة · نزول الدرجة).
-              warnings: r.warnings,
-              advisories: r.advisories || [],
-              error: r.error,
-            },
-          };
-        });
+        const logRows = results.map((r, i) => buildReLogRow(r, orders[i], job, employee, now));
 
         // ⑥ تاريخ الحالة عبر الأدوات. KPIs زمن الدورة بتتقرا من
         //    `tool = 'metafields_change'` **فقط**، فنقلة مش مكتوبة هناك = نقلة
@@ -5531,24 +6174,8 @@ export default {
         //    الوحيد** للصفوف دي، لأن الرفع ماكانش بيحرّك حالة أصلًا. بقى
         //    مصدرين من v2.3.0 — والاتنين بيكتبوا نفس الشكل بالظبط.
         const mfChangeRows = results.flatMap((r, i) => {
-          if (!r.s2Written) return [];
-          const order = orders[i];
-          const before = order.s2Status || job.expectedStatus;
-          return [{
-            timestamp: now, tool: 'metafields_change', type: 'update', employee,
-            orderId: order.id, orderName: order.name,
-            valueBefore: before,
-            valueAfter: job.uploadStatus,
-            notes: `status_2_r_e: ${before} → ${job.uploadStatus} (via ${job.tool} · ${job.uploadedType})`,
-            extra: {
-              // v2.34.3 (14-12-2026): `metafieldKey` بدون `custom.` + `newValue` + `workerTimestamp` — نفس شكل `order_status`
-              // (Rule 9 · order-lifecycle v1.18.0). قبل كده كان `custom.status_2_r_e` ومن غير `newValue`.
-              metafieldKey: 'status_2_r_e', newValue: job.uploadStatus, workerTimestamp: new Date().toISOString(),
-              sourceTool: job.tool,
-              jobType: job.jobType, source: 'upload_re',
-              tracking_number: r.trackingNumber,
-            },
-          }];
+          const row = buildS2ChangeRow(r, orders[i], job, employee, now);
+          return row ? [row] : [];
         });
 
         let logged = true, logError = null;
@@ -5572,6 +6199,34 @@ export default {
           //    ترتيب انتهاء الرفع.
           results, summary, counts: summary, logged, logError,
         }, 200, request);
+      }
+
+      // ─── §REUPLOAD-ENDPOINTS — تاب «إعادة رفع» (v2.38.0) ──────────
+      if (action === 'reupload_lookup') {
+        if (request.method !== 'POST') return json({ error: 'POST required' }, 405, request);
+        assertEnv(env, 'shopify', 'bosta');
+        const body = await request.json().catch(() => ({}));
+        const q = parseReupQuery(cleanText(body.method), body.value);
+        if (q.error) return json({ ok: false, error: q.error }, 400, request);
+        const token = await getAccessToken(env);
+        const catalog = await getCatalog(env);
+        const { _raw, ...data } = await reupLookup(env, token, catalog, q);
+        return json({ version: WORKER_VERSION, ...data }, 200, request);
+      }
+
+      // 🔴 بيلغي شحنة وبينشئ غيرها بفلوس
+      if (action === 'reupload') {
+        if (request.method !== 'POST') return json({ error: 'POST required' }, 405, request);
+        assertEnv(env, 'shopify', 'bosta');
+        const body = await request.json().catch(() => ({}));
+        const token = await getAccessToken(env);
+        const catalog = await getCatalog(env);
+        // 🔴 بين الإلغاء والإنشاء ممنوع التوقف: لو الصفحة اتقفلت أو الشبكة قطعت، التنفيذ
+        //    بيكمّل (`waitUntil`) بدل ما يسيب أوردر شحنته اتلغت والجديدة ما اتعملتش.
+        const run = reupRun(env, token, catalog, body);
+        ctx?.waitUntil?.(run.catch(() => {}));
+        const out = await run;
+        return json(out.json, out.status, request);
       }
 
       // 🔴 الإلغاء بقى شامل الأنواع التلاتة (v2.10.0) — كان مقصور على R/E
@@ -5662,45 +6317,7 @@ export default {
         const gid = orderId.startsWith('gid://') ? orderId : `gid://shopify/Order/${orderId}`;
         const token = await getAccessToken(env);
 
-        let tagCleared = false, tagError = null;
-        try {
-          const MUT_TAG = `
-            mutation RemoveTag($id: ID!, $tags: [String!]!) {
-              tagsRemove(id: $id, tags: $tags) { node { id } userErrors { field message } }
-            }
-          `;
-          const tagData = await shopifyGQL(env, token, MUT_TAG, { id: gid, tags: [job.tag] }, 'tagsRemove');
-          const tagRes  = tagData.data?.tagsRemove;
-          const tagErrs = tagRes?.userErrors || [];
-          if (tagErrs.length) throw new Error(tagErrs.map(e => e.message).join(' | '));
-          if (!tagRes?.node?.id) throw new Error('شوبيفاي ما أكدتش مسح التاج');
-          tagCleared = true;
-        } catch (e) { tagError = e.message; }
-
-        // ⚠️ ميوتيشن منفصلة عمدًا عن أي `metafieldsSet` — مسح ممنوع يتحط
-        // `value: ''` جوّه نداء بيكتب قيم حقيقية (`shopify-graphql-helper`
-        // Step 6): بند مرفوض واحد بيسقّط النداء كله.
-        let mfCleared = false, mfError = null;
-        try {
-          const MUT_MF = `
-            mutation DeleteMf($metafields: [MetafieldIdentifierInput!]!) {
-              metafieldsDelete(metafields: $metafields) {
-                deletedMetafields { key namespace ownerId }
-                userErrors { field message }
-              }
-            }
-          `;
-          const mfData = await shopifyGQL(env, token, MUT_MF, {
-            metafields: [{ ownerId: gid, namespace: 'custom', key: job.trackingMf.key }],
-          }, 'metafieldsDelete');
-          const mfRes  = mfData.data?.metafieldsDelete;
-          const mfErrs = mfRes?.userErrors || [];
-          if (mfErrs.length) throw new Error(mfErrs.map(e => e.message).join(' | '));
-          const deleted = mfRes?.deletedMetafields || [];
-          const confirmed = deleted.some(d => d.key === job.trackingMf.key && d.ownerId === gid);
-          if (!confirmed) throw new Error(`شوبيفاي ما أكدتش مسح custom.${job.trackingMf.key}`);
-          mfCleared = true;
-        } catch (e) { mfError = e.message; }
+        const { tagCleared, tagError, mfCleared, mfError } = await clearUploadMarksOnShopify(env, token, gid, job);
 
         let logged = true, logError = null;
         try {

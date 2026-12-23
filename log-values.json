@@ -76,12 +76,12 @@
       "tool": "bosta_exchange_export",
       "result": ["success", "already", "error"],
       "stage": null,
-      "desc": "إلغاء شحنة بوسطة استرجاع/استبدال قبل رفع شحنة تانية — already لو كانت ملغية عند بوسطة خلاص"
+      "desc": "إلغاء شحنة بوسطة استرجاع/استبدال قبل رفع شحنة تانية — already لو كانت ملغية عند بوسطة خلاص (ومن إعادة الرفع v2.38.0: extra.reupload)"
     },
     "s1_cancelled": {
       "result": ["success", "already", "error"],
       "stage": null,
-      "desc": "إلغاء شحنة بوسطة شحن عادي (type 10) قبل رفع شحنة تانية — already لو كانت ملغية عند بوسطة خلاص (v2.10.0)"
+      "desc": "إلغاء شحنة بوسطة شحن عادي (type 10) قبل رفع شحنة تانية — already لو كانت ملغية عند بوسطة خلاص (v2.10.0 · ومن إعادة الرفع v2.38.0: extra.reupload)"
     },
     "s1_marks_cleared": {
       "result": null,
