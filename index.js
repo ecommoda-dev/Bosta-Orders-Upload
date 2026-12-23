@@ -3,6 +3,8 @@
 // skills: worker-builder v4.5.0 · html-builder v7.2.0 · constants v6.4.0 ·
 //         bosta-api-helper v5.0.0 (§REUPLOAD على v7.1.0) · shopify-graphql-helper v2.2.0 ·
 //         order-lifecycle v1.19.0 — 23-12-2026
+// v2.39.0 (23-12-2026) — `reupload_lookup` بيرجّع `contents` لكل شحنة (عدد القطع ووصف المنتجات المرفوعة
+//   فعلًا، من `GET` للبوليصة — للعرض بس) و`row.itemsDescription` للشحن العادي (نفس وصف الـ payload).
 // v2.38.0 (23-12-2026) — تاب «إعادة رفع»: `reupload_lookup` (قراءة) و`reupload` (إلغاء الشحنة القديمة ثم
 //   رفع الجديدة). الإلغاء في آخر لحظة قبل أول طلب إنشاء (`env.__beforeCreate` جوّه `createDelivery`)،
 //   ومسموح بس في حالات 10 · 11 · 20. قفل `reupload_locks` على الأوردر. §REUPLOAD.
@@ -186,7 +188,7 @@ const TOOL_NAME      = 'bosta_orders_upload';    // s1 — الشحن العاد
 const TOOL_NAME_RE   = 'bosta_exchange_export';  // الاسترجاع/الاستبدال — القيمة التاريخية، ٥٦٦ صف من 05-05-2026
 // تاب السجل بيقرا الاتنين — من غير ده الدمج بيقطع تاريخ الموظف نُصّين.
 const LOG_TOOLS      = [TOOL_NAME, TOOL_NAME_RE];
-const WORKER_VERSION = '2.38.0';
+const WORKER_VERSION = '2.39.0';
 const API_VERSION    = '2026-01';
 
 // ─── §CONSTANTS::jobs ───
@@ -3046,6 +3048,14 @@ function nextAddressDegree(mode, errorCode, zoneId) {
   return null;
 }
 
+// ─── §BOSTA::s1Description ───
+// 🔴 مصدر واحد لوصف المنتجات: اللي بيتبعت لبوسطة = اللي المعاينة في تاب «إعادة رفع» بتعرضه.
+function s1Description(lines) {
+  return lines
+    .map(li => `${li.sku || li.title || '-'} / ${li.variantTitle || '-'} x${li.currentQuantity}`)
+    .join(' + ').slice(0, 900);
+}
+
 // ─── §BOSTA::buildDeliveryPayload ───
 function buildDeliveryPayload(order, plan, mode) {
   const sa = order.shippingAddress || {};
@@ -3076,9 +3086,7 @@ function buildDeliveryPayload(order, plan, mode) {
 
   const lines = (order.lineItems?.nodes || []).filter(li => (li.currentQuantity || 0) > 0);
   const itemsCount = lines.reduce((s, li) => s + (li.currentQuantity || 0), 0);
-  const description = lines
-    .map(li => `${li.sku || li.title || '-'} / ${li.variantTitle || '-'} x${li.currentQuantity}`)
-    .join(' + ').slice(0, 900);
+  const description = s1Description(lines);
 
   const firstLine = [
     [sa.address1, sa.address2].filter(Boolean).join(' - '),
@@ -3742,6 +3750,7 @@ function buildRow(order, catalog) {
     cod:         Math.max(0, Number(order.totalOutstandingSet?.presentmentMoney?.amount || 0)),
     goodsValue:  Math.abs(Number(order.currentSubtotalPriceSet?.presentmentMoney?.amount || 0)),
     itemsCount:  lines.reduce((s, li) => s + (li.currentQuantity || 0), 0),
+    itemsDescription: s1Description(lines),
     note:        order.note || '',
     // حالة الرفع السابق — الصف بيفضل ظاهر ومعاه تنبيه، مش بيتشال
     alreadyUploaded: !!(trackingBefore || hasTag),
@@ -5117,6 +5126,55 @@ function reupShipmentJob(d) {
   return '?';
 }
 
+// ─── §REUPLOAD::contents — إيه اللي اترفع فعلًا في الشحنة ───
+// الشحن العادي: `specs` (الخارج) · الاسترجاع: `returnSpecs` (الراجع) · الاستبدال: الاتنين.
+// 🔴 على الاسترجاع بوسطة بتملا `specs` بقيمة افتراضية من عندها (`itemsCount:1` بلا وصف) — بتتهمل.
+function reupPackage(specs, dir) {
+  const count = Number(specs?.packageDetails?.itemsCount);
+  const description = cleanText(specs?.packageDetails?.description);
+  if (!description && !(count > 0)) return null;
+  return { dir, count: count > 0 ? count : null, description: description || null };
+}
+function reupContents(d, job) {
+  const out = reupPackage(d?.specs, 'out');
+  const back = reupPackage(d?.returnSpecs, 'back');
+  if (job === JOB_S1) return out ? [out] : [];
+  if (job === JOB_RETURN) return back ? [back] : [];
+  return [out, back].filter(Boolean);
+}
+
+// `POST /deliveries/search` مش مضمون يرجّع تفاصيل الطرد — `GET` للبوليصة هو المصدر
+// (نفس نمط `Bosta-Order-Lookup`). **للعرض بس**: فشله مابيمنعش ولا بيغيّر أي قرار.
+const REUP_MAX_DETAIL_FETCH = 5;
+const REUP_DETAIL_TIMEOUT_MS = 8000;
+async function reupBostaGet(env, tn) {
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), REUP_DETAIL_TIMEOUT_MS);
+  try {
+    const resp = await fetch(`${BOSTA_BASE}/deliveries/business/${encodeURIComponent(tn)}`,
+      { headers: bostaHeaders(env), signal: ctl.signal });
+    const text = await resp.text();
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    const raw = JSON.parse(text);
+    if (raw?.success === false) throw new Error(cleanText(raw?.message) || 'بوسطة رفضت القراءة');
+    return (raw?.data && typeof raw.data === 'object' && !Array.isArray(raw.data)) ? raw.data : raw;
+  } finally { clearTimeout(timer); }
+}
+async function reupAttachContents(env, shipments) {
+  const need = (shipments || [])
+    .filter((s) => s.role !== 'gone' && (!s.contents.length || s.contents.some((c) => !c.description)))
+    .slice(0, REUP_MAX_DETAIL_FETCH);
+  await Promise.all(need.map(async (s) => {
+    try {
+      const full = await reupBostaGet(env, s.trackingNumber);
+      const contents = reupContents(full, s.jobType);
+      if (contents.length) s.contents = contents;
+    } catch (e) {
+      s.contentsError = e.name === 'AbortError' ? 'بوسطة اتأخرت في الرد' : e.message;
+    }
+  }));
+}
+
 function reupShipment(d) {
   const stateCode = Number(d?.state?.code);
   const typeCode = Number(d?.type?.code) || null;
@@ -5137,6 +5195,7 @@ function reupShipment(d) {
     uref: cleanText(d?.uniqueBusinessReference) || null,
     businessReference: cleanText(d?.businessReference) || null,
     cls,
+    contents: reupContents(d, reupShipmentJob(d)),
   };
 }
 
@@ -6211,6 +6270,7 @@ export default {
         const token = await getAccessToken(env);
         const catalog = await getCatalog(env);
         const { _raw, ...data } = await reupLookup(env, token, catalog, q);
+        if (data.ok) await reupAttachContents(env, data.shipments);
         return json({ version: WORKER_VERSION, ...data }, 200, request);
       }
 
