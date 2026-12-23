@@ -183,7 +183,7 @@ const TOOL_NAME      = 'bosta_orders_upload';    // s1 — الشحن العاد
 const TOOL_NAME_RE   = 'bosta_exchange_export';  // الاسترجاع/الاستبدال — القيمة التاريخية، ٥٦٦ صف من 05-05-2026
 // تاب السجل بيقرا الاتنين — من غير ده الدمج بيقطع تاريخ الموظف نُصّين.
 const LOG_TOOLS      = [TOOL_NAME, TOOL_NAME_RE];
-const WORKER_VERSION = '2.34.3';
+const WORKER_VERSION = '2.35.0';
 const API_VERSION    = '2026-01';
 
 // ─── §CONSTANTS::jobs ───
@@ -2324,7 +2324,21 @@ async function loadAddressAliases(env, { fresh = false } = {}) {
   }
 }
 
+// 🔴 v2.35.0 (#71907) — المرادف بيتحط **مكان** الكلمة مش في آخر النص. «سيدي عبدالرحمن» مع
+//    «عبدالرحمن = عبد الرحمن» كانت بتطلع «سيدي عبدالرحمن … عبد الرحمن»، فاسم الكتالوج
+//    «سيدي عبد الرحمن» عمره ما يتلاقي. بنفس سوابق `containsName`.
+function replaceName(textN, from, to) {
+  const strip = x => x.startsWith('ال') && x.length - 2 >= 3 ? x.slice(2) : x;
+  const bare = strip(from);
+  let hay = ' ' + textN + ' ';
+  for (const pre of NAME_PREFIXES) {
+    hay = hay.split(' ' + pre + bare + ' ').join(' ' + pre + (pre.endsWith('ال') ? strip(to) : to) + ' ');
+  }
+  return hay.trim();
+}
+
 // توسيع نص خانة واحدة. بيرجّع { textN, exactAlt }.
+// النص = الأصلي + نسخة لكل مرادف مطبَّق، مفصولين بـ«|» عشان مفيش اسم يتكوّن عبر الحد.
 function applyAliasesToText(rawN, aliases) {
   if (!rawN || !aliases || !aliases.length) return { textN: rawN, exactAlt: [] };
   const add = [], exactAlt = [];
@@ -2332,10 +2346,13 @@ function applyAliasesToText(rawN, aliases) {
     for (const [a, b] of [[r.termN, r.aliasN], [r.aliasN, r.termN]]) {
       if (!a || !b) continue;
       if (rawN === a) exactAlt.push(b);
-      if (containsName(rawN, a) && !containsName(rawN, b) && !add.includes(b)) add.push(b);
+      if (containsName(rawN, a) && !containsName(rawN, b)) {
+        const variant = replaceName(rawN, a, b);
+        if (variant !== rawN && !add.includes(variant)) { add.push(variant); exactAlt.push(variant); }
+      }
     }
   }
-  return { textN: add.length ? rawN + ' ' + add.join(' ') : rawN, exactAlt };
+  return { textN: [rawN, ...add].join(' | '), exactAlt };
 }
 
 // ─── §BOSTA::zoneRules — v2.29.0 (طلب أحمد 07-12-2026) ───
@@ -2701,6 +2718,8 @@ function resolveAddress(order, catalog) {
     catalogWarning: fieldMissing ? 'dropOffAvailability غايب من كتالوج بوسطة — المطابقة اتعطّلت' : null,
     candidates: matches.map(m => ({
       id: m.id, name: m.name, nameAr: m.nameAr, zone: m.zone,
+      // v2.35.0 — لاختيار «المدينة فقط» من الجدول (الواجهة بتبعت `zoneId` والـ Worker بيتحقق منه)
+      zoneAr: m.zoneAr || '', zoneId: m.zoneId || null,
       matchedText: m.matchedText, fieldLabel: m.fieldLabel,
     })),
     crossCity: [],

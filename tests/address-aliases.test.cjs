@@ -75,6 +75,16 @@ ok(!r.textN.includes(api.normText('جججج')), '⑦ مفيش تعدية');
   c = mkA(); c.aliases = [rule('Somoha','سموحه')];
   p = api.resolveAddress(o, c);
   ok(p.mode === 'district' && p.districtId === 's1', '⑨ إنجليزي↔عربي');
+  // ⑩ #71907: المرادف جزء من اسم مركّب — «سيدي عبدالرحمن» لازم يطابق «سيدي عبد الرحمن»
+  const mkM = () => { const c = { cities:[{ cityId:'Jrb6X6ucjiYgMP4T7', cityName:'Alexandria', cityAr:'الإسكندرية', districts:[
+    D('m1','Sidi AbdelRahman','سيدي عبد الرحمن','ElAlamein'), D('m2','Other','حي اخر') ]}]}; api.ensureNormalized(c); return c; };
+  const om = { shippingAddress:{ city:'مطروح', address1:'مطروح سيدي عبدالرحمن اول الشارع الرئيسي', province:'Alexandria', provinceCode:'ALX' } };
+  c = mkM(); c.aliases = [rule('عبدالرحمن','عبد الرحمن')];
+  p = api.resolveAddress(om, c);
+  ok(p.mode === 'district' && p.districtId === 'm1', '⑩ مرادف جوّه اسم مركّب: ' + p.mode);
+  // ⑪ مفيش اسم بيتكوّن عبر الحد بين النص الأصلي والنسخة
+  const a = api.applyAliasesToText(api.normText('عبدالرحمن شارع سيدي'), [rule('عبدالرحمن','عبد الرحمن')]);
+  ok(!a.textN.includes(api.normText('سيدي عبد الرحمن')), '⑪ الفاصل');
   console.log(`${pass} passed, ${fail} failed`);
   process.exit(fail ? 1 : 0);
 })();
