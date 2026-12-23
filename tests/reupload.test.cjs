@@ -119,6 +119,12 @@ function fakeFetch(w) {
         : w.shipments;   // 🔴 عمدًا بيرجّع كل حاجة — الفلترة لازم تبقى عندنا
       return jr(200, { success: true, data: { deliveries: list } });
     }
+    const one = u.match(/\/deliveries\/business\/(\d+)$/);
+    if (one && (opts.method || 'GET') === 'GET') {
+      w.calls.push(`bosta:get:${one[1]}`);
+      if (w.getFails) return jr(500, { success: false });
+      return jr(200, { success: true, data: { trackingNumber: one[1], ...(w.details?.[one[1]] || {}) } });
+    }
     if (u.includes('/terminate')) {
       const tn = u.split('/business/')[1].split('/')[0];
       w.calls.push(`bosta:terminate:${tn}`);
@@ -182,6 +188,41 @@ const types = (w) => w.logs.map((l) => l.type);
 const idx = (w, name) => w.calls.indexOf(name);
 
 (async () => {
+  console.log('⓪ محتوى الشحنة القديمة والمعاينة');
+  {
+    const w = makeWorld({ details: { 1111111111: { specs: { packageDetails: { itemsCount: 2, description: 'SKU-A / 42 x2' } } } } });
+    const r = await lookup(w);
+    const c = r.body.shipments?.[0]?.contents;
+    ok('عدد القطع والمنتجات من بوسطة', c?.length === 1 && c[0].count === 2 && c[0].description === 'SKU-A / 42 x2' && c[0].dir === 'out', r.body.shipments);
+    ok('وصف الشحنة الجديدة = اللي هيتبعت', r.body.row?.itemsDescription === 'SKU-A / - x1', r.body.row?.itemsDescription);
+    await redo(w);
+    ok('نفس الوصف في payload الإنشاء', w.created[0]?.specs?.packageDetails?.description === r.body.row?.itemsDescription, w.created[0]?.specs);
+    ok('التنفيذ مابيقراش تفاصيل البوليصة', w.calls.filter((x) => x.startsWith('bosta:get:')).length === 1, w.calls);
+  }
+  {
+    const w = makeWorld({ getFails: true });
+    const r = await lookup(w);
+    ok('فشل قراءة التفاصيل مابيمنعش', r.body.ok && !r.body.blocked && r.body.cancel.length === 1 && !!r.body.shipments[0].contentsError, r.body);
+  }
+  {
+    const w = makeWorld({ s2: 'Confirmed + EXCHANGE', trackS1: null, trackS2: '3333333333', tags: ['Bosta_Uploaded_S2'],
+      returns: [cycle({ exchangeLineItems: { edges: [] } })],
+      shipments: [ship('3333333333', 30, 10)],
+      details: { 3333333333: { specs: { packageDetails: { itemsCount: 1, description: 'NEW x1' } },
+        returnSpecs: { packageDetails: { itemsCount: 1, description: 'OLD x1' } } } } });
+    const r = await lookup(w);
+    const c = r.body.shipments?.[0]?.contents || [];
+    ok('استبدال: الخارج والراجع', c.length === 2 && c[0].dir === 'out' && c[1].dir === 'back', c);
+  }
+  {
+    const w = makeWorld({ s2: 'Confirmed + RETURN', trackS1: null, trackS2: '4444444444', tags: ['Bosta_Uploaded_S2'],
+      shipments: [ship('4444444444', 25, 10, { specs: { packageDetails: { itemsCount: 1 } }, returnSpecs: { packageDetails: { itemsCount: 1, description: 'BACK x1' } } })] });
+    const r = await lookup(w);
+    const c = r.body.shipments?.[0]?.contents || [];
+    ok('استرجاع: الراجع بس (specs الافتراضي بيتهمل)', c.length === 1 && c[0].dir === 'back' && c[0].description === 'BACK x1', c);
+    ok('تفاصيل كاملة من البحث = من غير GET', !w.calls.some((x) => x.startsWith('bosta:get:')), w.calls);
+  }
+
   console.log('① البحث برقم الأوردر');
   {
     const w = makeWorld();
