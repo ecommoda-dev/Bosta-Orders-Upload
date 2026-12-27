@@ -1,8 +1,13 @@
 // ══════════════════════════════════════════════════════════════
 // EcomModa — Bosta-Orders-Upload (v2.0.0)
-// skills: worker-builder v4.5.0 · html-builder v7.2.0 · constants v6.4.0 ·
-//         bosta-api-helper v5.0.0 (§REUPLOAD على v7.1.0) · shopify-graphql-helper v2.2.0 ·
-//         order-lifecycle v1.19.0 — 23-12-2026
+// skills: worker-builder v4.5.0 · html-builder v7.2.0 · constants v6.5.0 (§1 API Version بس) ·
+//         bosta-api-helper v5.0.0 (§REUPLOAD على v7.1.0) · shopify-graphql-helper v3.4.0 (§1B ترقية 2026-10 بس) ·
+//         order-lifecycle v1.19.0 — 27-12-2026
+// v2.41.0 (27-12-2026) — ترقية Shopify Admin API `2026-01` → `2026-10` (`API_VERSION`). صفر تغيير منطق:
+//   كل وثائق GraphQL (٢٣) اتفحصت على 2026-10 (probe) — PASS، وفلاتر `metafields.custom.*` (zone ·
+//   manual_status · status_2_r_e · courier — الأربعة filterable) اتجرّبت قراءة حية. 🟡 `orderUpdate` بـ
+//   `shippingAddress` (`syncShopifyProvince`) بيعيد حساب الضرايب على 2026-10 — المتجر من غير ضرايب
+//   (taxesIncluded=false · آخر ٢٠ أوردر totalTax=0 بلا taxLines · 27-12-2026) فمفيش أثر النهارده.
 // v2.40.0 (27-12-2026) — `diag`: سطر «تطبيق شوبيفاي» (اسم الـ Custom App والـ Client ID) وسطر «API version»
 //   (المطلوب ↔ اللي شوبيفاي ردّت بيه فعلًا من الهيدر `X-Shopify-API-Version`). `API_VERSION` نفسه ما اتغيّرش.
 // v2.39.0 (23-12-2026) — `reupload_lookup` بيرجّع `contents` لكل شحنة (عدد القطع ووصف المنتجات المرفوعة
@@ -190,8 +195,8 @@ const TOOL_NAME      = 'bosta_orders_upload';    // s1 — الشحن العاد
 const TOOL_NAME_RE   = 'bosta_exchange_export';  // الاسترجاع/الاستبدال — القيمة التاريخية، ٥٦٦ صف من 05-05-2026
 // تاب السجل بيقرا الاتنين — من غير ده الدمج بيقطع تاريخ الموظف نُصّين.
 const LOG_TOOLS      = [TOOL_NAME, TOOL_NAME_RE];
-const WORKER_VERSION = '2.40.0';
-const API_VERSION    = '2026-01';
+const WORKER_VERSION = '2.41.0';
+const API_VERSION    = '2026-10';
 
 // ─── §CONSTANTS::jobs ───
 // الوضع هو اللي بيحدد: استعلام شوبيفاي · نوع شحنة بوسطة · اتجاه العنوان ·

@@ -90,7 +90,7 @@
 | قيمة `tool` قديمة تتشطب | ~~`bosta_upload`~~ | ✅ **قرار أحمد 06-09-2026:** القيمة القديمة (صفر صفوف · صفر كود · `ecommoda-constants` §11 بند 3) **تتشطب**، ومتتعادش استخدامها |
 | السر | `BOSTA_API_KEY` | ✅ **اتحسم 06-09-2026: يتشارك** مع باقي أدوات بوسطة — حساب بوسطة واحد، مفيش سبب لسر تاني (`ecommoda-constants` §11 بند 19) |
 | `SHOP_DOMAIN` | `6c7e1a-53.myshopify.com` | `ecommoda-constants` §1 — في `[vars]` |
-| Shopify API version | `2026-01` | `ecommoda-constants` §1 — صريحة دايمًا |
+| Shopify API version | `2026-10` | `ecommoda-constants` §1 — صريحة دايمًا (اترفعت من `2026-01` في v2.41.0 · 27-12-2026) |
 | D1 binding | `DB` | إلزامي، أي اسم تاني = كتابة فاشلة بصمت |
 
 ### ثوابت بوسطة (مؤكَّدة 05-09-2026)
