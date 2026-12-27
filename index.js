@@ -3,6 +3,8 @@
 // skills: worker-builder v4.5.0 · html-builder v7.2.0 · constants v6.4.0 ·
 //         bosta-api-helper v5.0.0 (§REUPLOAD على v7.1.0) · shopify-graphql-helper v2.2.0 ·
 //         order-lifecycle v1.19.0 — 23-12-2026
+// v2.40.0 (27-12-2026) — `diag`: سطر «تطبيق شوبيفاي» (اسم الـ Custom App والـ Client ID) وسطر «API version»
+//   (المطلوب ↔ اللي شوبيفاي ردّت بيه فعلًا من الهيدر `X-Shopify-API-Version`). `API_VERSION` نفسه ما اتغيّرش.
 // v2.39.0 (23-12-2026) — `reupload_lookup` بيرجّع `contents` لكل شحنة (عدد القطع ووصف المنتجات المرفوعة
 //   فعلًا، من `GET` للبوليصة — للعرض بس) و`row.itemsDescription` للشحن العادي (نفس وصف الـ payload).
 // v2.38.0 (23-12-2026) — تاب «إعادة رفع»: `reupload_lookup` (قراءة) و`reupload` (إلغاء الشحنة القديمة ثم
@@ -188,7 +190,7 @@ const TOOL_NAME      = 'bosta_orders_upload';    // s1 — الشحن العاد
 const TOOL_NAME_RE   = 'bosta_exchange_export';  // الاسترجاع/الاستبدال — القيمة التاريخية، ٥٦٦ صف من 05-05-2026
 // تاب السجل بيقرا الاتنين — من غير ده الدمج بيقطع تاريخ الموظف نُصّين.
 const LOG_TOOLS      = [TOOL_NAME, TOOL_NAME_RE];
-const WORKER_VERSION = '2.39.0';
+const WORKER_VERSION = '2.40.0';
 const API_VERSION    = '2026-01';
 
 // ─── §CONSTANTS::jobs ───
@@ -1020,6 +1022,8 @@ async function shopifyGQL(env, token, query, variables = {}, opName = 'shopify')
     }
 
     if (!data.data) throw new Error(`${opName}: رد شوبيفاي بدون data — ${text.slice(0, 180)}`);
+    // الإصدار اللي شوبيفاي نفّذت بيه فعلًا — بيختلف عن المطلوب لما المطلوب دعمه يخلص (fall forward).
+    data.apiVersionServed = resp.headers?.get?.('X-Shopify-API-Version') || null;
     return data;
   }
   throw lastErr || new Error(`${opName}: فشل غير معروف`);
@@ -5780,7 +5784,28 @@ export default {
           const d = await shopifyGQL(env, token,
             `{ currentAppInstallation { accessScopes { handle } } }`, {}, 'diagScopes');
           const scopes = (d.data?.currentAppInstallation?.accessScopes || []).map(s => s.handle);
-          checks.push({ ok: true, label: 'شوبيفاي OAuth', detail: `نجح · API ${API_VERSION}` });
+          checks.push({ ok: true, label: 'شوبيفاي OAuth', detail: 'نجح' });
+          const served = d.apiVersionServed;
+          checks.push({
+            ok: served === API_VERSION,
+            label: 'شوبيفاي API version',
+            detail: !served
+              ? `المطلوب ${API_VERSION} · شوبيفاي ما رجّعتش الهيدر X-Shopify-API-Version`
+              : served === API_VERSION
+                ? `المطلوب ${API_VERSION} · الفعلي ${served}`
+                : `المطلوب ${API_VERSION} · **الفعلي ${served}** — الأداة شغّالة على إصدار غير المكتوب في الكود`,
+          });
+          // استعلام منفصل بـ try لوحده: فشل معرفة الاسم مايوقّعش فحص الصلاحيات.
+          try {
+            const a = await shopifyGQL(env, token,
+              `{ currentAppInstallation { app { title apiKey } } }`, {}, 'diagApp');
+            const app = a.data?.currentAppInstallation?.app;
+            checks.push({
+              ok: !!app?.title,
+              label: 'تطبيق شوبيفاي (Custom App)',
+              detail: app?.title ? `${app.title} · Client ID ${app.apiKey}` : 'شوبيفاي ما رجّعتش اسم التطبيق',
+            });
+          } catch (e) { checks.push({ ok: false, label: 'تطبيق شوبيفاي (Custom App)', detail: e.message }); }
           checks.push({
             ok: scopes.includes('write_orders'),
             label: 'صلاحية write_orders',
