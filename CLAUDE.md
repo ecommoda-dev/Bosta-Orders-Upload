@@ -8,7 +8,7 @@
 (25) و**استبدال** (30). بتعرض الأوردرات المؤهَّلة لكل نوع، والموظف بيرفعها جماعيًا،
 والأداة بتكتب النتيجة على شوبيفاي وبتسجّلها في D1.
 **مين بيستخدمها:** العمليات · المخزن
-**الإصدار:** Worker `v2.40.0` — 🔴 **الريبو ده بقى Worker بس من v3.0.0، مفيش
+**الإصدار:** Worker `v2.42.0` — 🔴 **الريبو ده بقى Worker بس من v3.0.0، مفيش
 رقم واجهة هنا خالص** (راجع البلوك تحت)
 
 > **v2.0.0 = الدمج.** `Bosta-Return-Exchange-Exporter` v6.0.0 اتنقلت هنا بالكامل.
@@ -1223,7 +1223,7 @@ git show <sha>:index.js
 
 | المهارة | الإصدار وقت آخر تعديل |
 |---|---|
-| ecommoda-worker-builder | v4.5.0 |
+| ecommoda-worker-builder | v4.6.1 |
 | ecommoda-html-builder | v7.1.0 |
 | ecommoda-constants | v6.5.0 (§1 API Version فقط — باقي البنود ماتراجعتش) |
 | bosta-api-helper | v5.0.0 |
@@ -1235,7 +1235,7 @@ git show <sha>:index.js
 > 🔴 قبل v2.34.3 كان `metafieldKey = 'custom.status_2_r_e'` (بـ `custom.`) ومن غير `newValue`. الصفوف القديمة (من الأداة دي ومن `Bosta-Return-Exchange-Exporter`
 > — نفس `sourceTool`) اتصحّحت بـ `fix-bosta-exchange-export-mfshape.sql` بعد النشر وبعد Time Travel bookmark.
 
-آخر مطابقة: 27-12-2026 · `index.js` v2.41.0 (ترقية الـ API بس — `constants`/`graphql-helper` اتحدّثوا لبنود الإصدار وبس؛ باقي الصفوف بصمة قديمة من 22-09-2026) · (`index.html` v2.19.3 — تاريخي، الملف اتشال v3.0.0)
+آخر مطابقة: 28-12-2026 · `index.js` v2.42.0 (`worker-builder` → v4.6.1: OAuth retry · queryCost · checker v3.2) · قبلها 27-12-2026 · v2.41.0 (ترقية الـ API بس — `constants`/`graphql-helper` اتحدّثوا لبنود الإصدار وبس؛ باقي الصفوف بصمة قديمة من 22-09-2026) · (`index.html` v2.19.3 — تاريخي، الملف اتشال v3.0.0)
 > ⚠️ **وv2.15.0 (28-09-2026 — طلب أحمد) اتعملت من غير مراجعة مهارات جديدة.**
 > إضافة `stripAdminPrefix()`/`ADMIN_PREFIXES` جوّه `matchDistrictsIn`
 > (`§BOSTA::matchDistrictsIn`) — نفس الدالة الموجودة، فرع إضافي بيتجرّب
@@ -1505,7 +1505,9 @@ git show <sha>:index.js
 21. 🔴 **`#57833` (شحنة `1383053709`) صورتها في المكانين** — اتعملت قبل v2.25.0. محتاجة إلغاء (`cancel_re`) وإعادة رفع بعد نشر v2.25.0 (راجع §v2.25.0 تحت). وأي شحنة CRP تانية اترفعت من 22-10 لحد النشر نفس الحكم.
 22. ✅ **اتقفل 24-10-2026 (v2.26.0) — الاستبدال اتقاس.** الداشبورد بيبعت صورة الراجع في `extraData.businessProofOfReturnedPackages` على Exchange زي Return. الباقي مفتوح في §v2.26.0 تحت (فلاج الاستبدال في الداشبورد `false` · مكان صورة الخارج في الداشبورد ما اتلقطش).
 
-آخر تحديث: 14-12-2026 (Worker v2.34.3 — شكل صف `metafields_change` موحَّد: `metafieldKey` بدون `custom.` + `newValue` + `workerTimestamp`).
+آخر تحديث: 28-12-2026 (Worker v2.42.0 — `worker-builder` v4.6.1: `getAccessToken` بـ retry/backoff · التقاط `queryCost` وعرضه في `diag` · `check-log-values.mjs` v3.2).
+
+آخر تحديث سابق: 14-12-2026 (Worker v2.34.3 — شكل صف `metafields_change` موحَّد: `metafieldKey` بدون `custom.` + `newValue` + `workerTimestamp`).
 
 آخر تحديث سابق: 29-09-2026 (Worker v2.16.0 — المطابقة على حدود كلمة مع سوابق «ال»/«و»/«وال» بدل `includes` الحرفي، بحل #57158 (قليوب جوّه القليوبيه).
 
@@ -1902,3 +1904,16 @@ git show <sha>:index.js
   `status_2_r_e` · `courier` — الأربعة filterable) اتجرّبت قراءة حية على 2026-10 ورجّعت أعداد طبيعية.
 - مفيش `@idempotent` ولا `changeFromQuantity` مطلوب (مفيش ميوتيشن مخزون/refund) · مفيش بوابة على `UNFULFILLED`.
 - 🟡 `orderUpdate` + `shippingAddress` بيعيد حساب الضرايب — المتجر من غير ضرايب ⇒ مفيش تغيير (البصمة فوق).
+
+---
+
+## v2.42.0 (28-12-2026) — مزامنة مع `ecommoda-worker-builder` v4.6.1
+
+- `getAccessToken`: retry + backoff بثابت `OAUTH_MAX_ATTEMPTS = 3` (٤٢٩/٥xx تصاعدي) — نفس الـ signature، مفيش كاش للتوكن (زي ما كان).
+- `shopifyGQL`: بتلتقط `extensions.cost` في `_lastThrottle`/`_lastQueryCost` (+ `costLog` اختياري كباراميتر سادس). صفر تغيير في العقد.
+- `diag`: سطرين معلومة ℹ️ من غير `ok` — `شوبيفاي throttleStatus (الرصيد)` و`شوبيفاي actualQueryCost (آخر نداء)`. سطرين
+  التطبيق والإصدار كانوا موجودين من v2.40.0 (بثابت `API_VERSION` الواحد).
+- `check-log-values.mjs` → v3.2. التشيك الجديد بيطابق `dynamicTypes` بالتعبير بحرفه (أول ١٢٠ حرف)، فـ`"row.skipped ?"`
+  اتبدّل بتعبير `logRow` كامل — كل قيمه (`skipped` + `*_BY_JOB`) مسجّلة أصلًا في `types` و`LOG_REGISTRY`.
+- حارس `WORKER_SECRET` و`MAX_BATCH` (٢٥) وترتيب السجل (`orderByClause`) و`clampInt` كانوا موجودين — ما اتلمسوش.
+- ⚠️ `tests/zone-cross-city.test.cjs` بيقرا `index.js` من مسار ثابت (`/home/user/Bosta-Orders-Upload/`) — بيفشل لو الريبو في مكان تاني. ما اتلمسش.
