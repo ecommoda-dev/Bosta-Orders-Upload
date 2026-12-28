@@ -1225,9 +1225,9 @@ git show <sha>:index.js
 |---|---|
 | ecommoda-worker-builder | v4.5.0 |
 | ecommoda-html-builder | v7.1.0 |
-| ecommoda-constants | v6.4.0 |
+| ecommoda-constants | v6.5.0 (§1 API Version فقط — باقي البنود ماتراجعتش) |
 | bosta-api-helper | v5.0.0 |
-| shopify-graphql-helper | v2.3.0 |
+| shopify-graphql-helper | v3.4.0 (§1B ترقية 2026-10 فقط — باقي البنود ماتراجعتش) |
 | ecommoda-order-lifecycle | v1.18.0 (Rule 9 — شكل صف `metafields_change`) |
 
 > ✅ **شكل `extra` في صف `metafields_change` (من v2.34.3 — 14-12-2026):** `{ sourceTool: 'bosta_exchange_export', metafieldKey: 'status_2_r_e',
@@ -1235,7 +1235,7 @@ git show <sha>:index.js
 > 🔴 قبل v2.34.3 كان `metafieldKey = 'custom.status_2_r_e'` (بـ `custom.`) ومن غير `newValue`. الصفوف القديمة (من الأداة دي ومن `Bosta-Return-Exchange-Exporter`
 > — نفس `sourceTool`) اتصحّحت بـ `fix-bosta-exchange-export-mfshape.sql` بعد النشر وبعد Time Travel bookmark.
 
-آخر مطابقة: 14-12-2026 · `index.js` v2.34.3 (بصمة قديمة متأخرة في باقي الصفوف — لسه من 22-09-2026، ما اتراجعتش في تعديل 14-12 لأنه تعديل شكل صف بس) · (`index.html` v2.19.3 — تاريخي، الملف اتشال v3.0.0)
+آخر مطابقة: 27-12-2026 · `index.js` v2.41.0 (ترقية الـ API بس — `constants`/`graphql-helper` اتحدّثوا لبنود الإصدار وبس؛ باقي الصفوف بصمة قديمة من 22-09-2026) · (`index.html` v2.19.3 — تاريخي، الملف اتشال v3.0.0)
 > ⚠️ **وv2.15.0 (28-09-2026 — طلب أحمد) اتعملت من غير مراجعة مهارات جديدة.**
 > إضافة `stripAdminPrefix()`/`ADMIN_PREFIXES` جوّه `matchDistrictsIn`
 > (`§BOSTA::matchDistrictsIn`) — نفس الدالة الموجودة، فرع إضافي بيتجرّب
@@ -1360,6 +1360,11 @@ git show <sha>:index.js
 > (مطلب v5.0.0 🔴) — الناقص كان `zoneId` بس، واتضاف.
 
 🔴 معلّقة: تسجيل قيم `type` و`tool` بتاعة R/E في `ecommoda-constants` §7
+🟡 `orderUpdate` بـ `shippingAddress` (`syncShopifyProvince`) بيعيد حساب الضرايب على الأوردرات غير المشحونة من
+2026-10. المتجر من غير ضرايب (اتأكد 27-12-2026: `shop.taxesIncluded=false` · آخر ٢٠ أوردر `totalTaxSet=0` بلا
+`taxLines`) ⇒ مفيش تغيير كود. لو اتفعّلت ضرايب على المتجر في أي وقت، المسار ده لازم يتراجع.
+🟡 `Customer.email` / `Customer.phone` (`buildReDetailsQuery`) deprecated على 2026-10 بس لسه شغّالين — متسابين في ترقية
+الـ API؛ البديل `defaultEmailAddress.emailAddress` / `defaultPhoneNumber.phoneNumber`.
 
 ## مسائل مفتوحة
 
@@ -1883,7 +1888,17 @@ git show <sha>:index.js
   Worker واخد منه الصلاحيات، والـ Client ID. فشله سطر أحمر لوحده، ومابيوقّعش فحص الصلاحيات.
 - سطر «شوبيفاي API version»: المطلوب (`API_VERSION`) ↔ الفعلي (هيدر `X-Shopify-API-Version`، `shopifyGQL` بيحطه في
   `apiVersionServed`). **اختلافهم أو غياب الهيدر = سطر أحمر.**
-- ⚠️ `API_VERSION` لسه `2026-01` — دعمه المتوقع يخلص 1-1-2027، وبعدها السطر هيبقى أحمر لحد الترقية (محتاجة
-  مراجعة الاستعلامات على الإصدار الجديد).
+- ⚠️ `API_VERSION` كان لسه `2026-01` وقتها — ✅ اترفع لـ `2026-10` في v2.41.0 (تحت).
 - ✅ `tests/diag-app-info.test.cjs`. الواجهة في الهبّين بتعرض سطور `diag` زي ما هي — مفيش تعديل هناك.
 - 📝 مطلوب لاحقًا (طلب أحمد): نقل البندين لمهارة `ecommoda-worker-builder` عشان يبقوا في كل الأدوات.
+
+---
+
+## v2.41.0 (27-12-2026) — ترقية Shopify Admin API `2026-01` → `2026-10`
+
+- `API_VERSION = '2026-10'` — سطر الـ `diag` «شوبيفاي API version» بيقارن الهيدر بالقيمة الجديدة من غير أي تعديل.
+  `tests/diag-app-info.test.cjs` اتحدّث للإصدار الجديد (والـ fall forward بقى `2027-01`).
+- كل وثائق GraphQL (٢٣) اتفحصت على 2026-10 بالـ probe — PASS. فلاتر البحث (`zone` · `manual_status` ·
+  `status_2_r_e` · `courier` — الأربعة filterable) اتجرّبت قراءة حية على 2026-10 ورجّعت أعداد طبيعية.
+- مفيش `@idempotent` ولا `changeFromQuantity` مطلوب (مفيش ميوتيشن مخزون/refund) · مفيش بوابة على `UNFULFILLED`.
+- 🟡 `orderUpdate` + `shippingAddress` بيعيد حساب الضرايب — المتجر من غير ضرايب ⇒ مفيش تغيير (البصمة فوق).

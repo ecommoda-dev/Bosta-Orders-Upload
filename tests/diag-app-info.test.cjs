@@ -3,7 +3,7 @@ const fs=require('fs'), vm=require('vm'), path=require('path');
 const src=fs.readFileSync(path.join(__dirname,'..','index.js'),'utf8').replace(/export default/,'globalThis.__w =');
 
 const APP={title:'Logistics-App',apiKey:'abc123'};
-let served='2026-01', appFails=false;
+let served='2026-10', appFails=false;
 const res=(obj)=>({ok:true,status:200,headers:{get:(k)=>k==='X-Shopify-API-Version'?served:null},
   text:async()=>JSON.stringify(obj),json:async()=>obj});
 const fakeFetch=async(u,o)=>{
@@ -34,12 +34,12 @@ ctx.globalThis=ctx; vm.createContext(ctx); vm.runInContext(src,ctx);
   const A='تطبيق شوبيفاي (Custom App)', V='شوبيفاي API version';
   let c=await diag();
   ok('اسم التطبيق والـ Client ID', c(A)?.ok && c(A).detail.includes('Logistics-App') && c(A).detail.includes('abc123'), c(A));
-  ok('المطلوب = الفعلي ← أخضر', c(V)?.ok===true && c(V).detail.includes('2026-01'), c(V));
-  served='2026-04'; c=await diag();
-  ok('fall forward ← أحمر وفيه الإصدارين', c(V)?.ok===false && c(V).detail.includes('2026-01') && c(V).detail.includes('2026-04'), c(V));
+  ok('المطلوب = الفعلي ← أخضر', c(V)?.ok===true && c(V).detail.includes('2026-10'), c(V));
+  served='2027-01'; c=await diag();
+  ok('fall forward ← أحمر وفيه الإصدارين', c(V)?.ok===false && c(V).detail.includes('2026-10') && c(V).detail.includes('2027-01'), c(V));
   served=null; c=await diag();
   ok('من غير هيدر ← أحمر', c(V)?.ok===false, c(V));
-  served='2026-01'; appFails=true; c=await diag();
+  served='2026-10'; appFails=true; c=await diag();
   ok('فشل اسم التطبيق ← سطر أحمر لوحده', c(A)?.ok===false, c(A));
   ok('وفحص الصلاحيات لسه شغّال', c('صلاحية write_orders')?.ok===true);
 
