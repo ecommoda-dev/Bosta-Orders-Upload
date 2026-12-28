@@ -1224,7 +1224,7 @@ git show <sha>:index.js
 | المهارة | الإصدار وقت آخر تعديل |
 |---|---|
 | ecommoda-worker-builder | v4.6.1 |
-| ecommoda-html-builder | v7.1.0 |
+| ecommoda-html-builder | v10.7.0 (واجهة الهبّين `Bosta-Orders-Upload.html` — اتراجعت 28-12-2026 من غير تعديل: كل بنود v7.2.0–v10.7.0 متطبّقة أو مش بتخصّها) |
 | ecommoda-constants | v6.5.0 (§1 API Version فقط — باقي البنود ماتراجعتش) |
 | bosta-api-helper | v5.0.0 |
 | shopify-graphql-helper | v3.4.0 (§1B ترقية 2026-10 فقط — باقي البنود ماتراجعتش) |
