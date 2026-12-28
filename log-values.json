@@ -2,7 +2,7 @@
   "tool": "bosta_orders_upload",
   "since": null,
   "dynamicTypes": [
-    "row.skipped ?",
+    "row.skipped ? 'skipped' : row.shopifyWriteFailed ? job.writeFailType : row.status === 'error' ? (row.trackingNumber ? jo",
     "r.status === 'error' ?",
     "job.exportType",
     "job.confirmType",

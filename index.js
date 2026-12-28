@@ -1,8 +1,11 @@
 // ══════════════════════════════════════════════════════════════
 // EcomModa — Bosta-Orders-Upload (v2.0.0)
-// skills: worker-builder v4.5.0 · html-builder v7.2.0 · constants v6.5.0 (§1 API Version بس) ·
+// skills: worker-builder v4.6.1 · html-builder v7.2.0 · constants v6.5.0 (§1 API Version بس) ·
 //         bosta-api-helper v5.0.0 (§REUPLOAD على v7.1.0) · shopify-graphql-helper v3.4.0 (§1B ترقية 2026-10 بس) ·
-//         order-lifecycle v1.19.0 — 27-12-2026
+//         order-lifecycle v1.19.0 — 28-12-2026
+// v2.42.0 (28-12-2026) — worker-builder v4.6.1: `getAccessToken` بـ retry + backoff (`OAUTH_MAX_ATTEMPTS = 3` · ⑯ ②)
+//   · `shopifyGQL` بتلتقط `extensions.cost` (⑮) و`diag` بيعرض `throttleStatus` و`actualQueryCost` كسطرين ℹ️
+//   · `check-log-values.mjs` → v3.2 (+ تعبير `logRow` بحرفه في `dynamicTypes`). صفر تغيير في منطق الرفع.
 // v2.41.0 (27-12-2026) — ترقية Shopify Admin API `2026-01` → `2026-10` (`API_VERSION`). صفر تغيير منطق:
 //   كل وثائق GraphQL (٢٣) اتفحصت على 2026-10 (probe) — PASS، وفلاتر `metafields.custom.*` (zone ·
 //   manual_status · status_2_r_e · courier — الأربعة filterable) اتجرّبت قراءة حية. 🟡 `orderUpdate` بـ
@@ -195,7 +198,7 @@ const TOOL_NAME      = 'bosta_orders_upload';    // s1 — الشحن العاد
 const TOOL_NAME_RE   = 'bosta_exchange_export';  // الاسترجاع/الاستبدال — القيمة التاريخية، ٥٦٦ صف من 05-05-2026
 // تاب السجل بيقرا الاتنين — من غير ده الدمج بيقطع تاريخ الموظف نُصّين.
 const LOG_TOOLS      = [TOOL_NAME, TOOL_NAME_RE];
-const WORKER_VERSION = '2.41.0';
+const WORKER_VERSION = '2.42.0';
 const API_VERSION    = '2026-10';
 
 // ─── §CONSTANTS::jobs ───
@@ -960,23 +963,44 @@ function resolveAuthTool(appId) { return AUTH_APPS.has(appId) ? appId : TOOL_NAM
 // ══════════════════════════════════════════════════════════════
 // §SHOPIFY
 // ══════════════════════════════════════════════════════════════
+// ─── §SHOPIFY::getAccessToken — retry + backoff (worker-builder Step 5A ⑯ ②) ───
+// ⚠️ التوكن مشترك بين كل Workers الستاك (نفس الـ Custom App) — ومعاه نفس ميزانية
+//    تكلفة GraphQL. فشل OAuth عابر هنا كان بيتحوّل فورًا لفشل كامل في الهب اللي
+//    بيحمّل أكتر من Worker بالتوازي. نفس انضباط `shopifyGQL`: ٣ محاولات، تصاعدي.
+const OAUTH_MAX_ATTEMPTS = 3;
+
 async function getAccessToken(env) {
-  const resp = await fetch(
-    `https://${env.SHOP_DOMAIN}/admin/oauth/access_token`,
-    {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        client_id:     env.CLIENT_ID,
-        client_secret: env.CLIENT_SECRET,
-        grant_type:    'client_credentials',
-      }),
+  let lastErr = null;
+  for (let attempt = 1; attempt <= OAUTH_MAX_ATTEMPTS; attempt++) {
+    try {
+      const resp = await fetch(
+        `https://${env.SHOP_DOMAIN}/admin/oauth/access_token`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            client_id:     env.CLIENT_ID,
+            client_secret: env.CLIENT_SECRET,
+            grant_type:    'client_credentials',
+          }),
+        }
+      );
+      if (!resp.ok) {
+        const retriable = resp.status === 429 || resp.status >= 500;
+        lastErr = new Error(`OAuth failed: ${resp.status}`);
+        if (retriable && attempt < OAUTH_MAX_ATTEMPTS) { await sleep(700 * attempt); continue; }
+        throw lastErr;
+      }
+      const data = await resp.json();
+      if (!data.access_token) throw new Error('No access_token in response');
+      return data.access_token;
+    } catch (e) {
+      lastErr = e;
+      if (attempt < OAUTH_MAX_ATTEMPTS) { await sleep(400 * attempt); continue; }
+      throw lastErr;
     }
-  );
-  if (!resp.ok) throw new Error(`OAuth failed: ${resp.status}`);
-  const data = await resp.json();
-  if (!data.access_token) throw new Error('No access_token in response');
-  return data.access_token;
+  }
+  throw lastErr || new Error('OAuth: فشل غير معروف');
 }
 
 // ─── §SHOPIFY::shopifyGQL — العقد الإلزامي، منسوخة كما هي ───
@@ -984,7 +1008,12 @@ async function getAccessToken(env) {
 //   ① فشل شبكة  ② HTTP status  ③ رد مش JSON  ④ data.errors  ⑤ data فاضية
 // ④ هو الخطير: ميوتيشن مترفوضة على مستوى الحقل بترجّع {"errors":[…],"data":null}
 // والـ userErrors بتبقى [] لأن مفيش payload أصلاً — كود بيفحص userErrors فقط بيقرا ده نجاح.
-async function shopifyGQL(env, token, query, variables = {}, opName = 'shopify') {
+// ⚠️ تكلفة الاستعلام — الرصيد المتبقي (`throttleStatus`) و«النداء ده كلّف كام»
+//    (`actualQueryCost`) رقمان مختلفان، و`diag` بيعرض الاتنين (worker-builder Step 5A ⑮).
+//    للقياس بس — صفر اعتماد من الواجهة عليهم. `costLog` اختياري.
+let _lastThrottle = null, _lastQueryCost = null;
+
+async function shopifyGQL(env, token, query, variables = {}, opName = 'shopify', costLog = null) {
   const MAX_ATTEMPTS = 3;
   let lastErr = null;
 
@@ -1029,6 +1058,12 @@ async function shopifyGQL(env, token, query, variables = {}, opName = 'shopify')
     if (!data.data) throw new Error(`${opName}: رد شوبيفاي بدون data — ${text.slice(0, 180)}`);
     // الإصدار اللي شوبيفاي نفّذت بيه فعلًا — بيختلف عن المطلوب لما المطلوب دعمه يخلص (fall forward).
     data.apiVersionServed = resp.headers?.get?.('X-Shopify-API-Version') || null;
+    if (data.extensions?.cost) {
+      const c = data.extensions.cost;
+      if (c.throttleStatus) _lastThrottle = c.throttleStatus;
+      _lastQueryCost = { op: opName, requested: c.requestedQueryCost ?? null, actual: c.actualQueryCost ?? null };
+      if (costLog) costLog.push({ op: opName, requested: c.requestedQueryCost ?? null, actual: c.actualQueryCost ?? null });
+    }
     return data;
   }
   throw lastErr || new Error(`${opName}: فشل غير معروف`);
@@ -5969,6 +6004,20 @@ export default {
           ok: !!env.IMAGES, label: 'Images binding (دمج صور الراجع)',
           detail: env.IMAGES ? 'مفعّل'
             : 'ناقص — [images] binding = "IMAGES" في wrangler.toml؛ من غيره أوردر الراجع اللي فيه +٣ صور بيتوقف قبل الإنشاء، والمقاس مابيتكتبش على الصور',
+        });
+        // تكلفة شوبيفاي — بندين منفصلين (worker-builder Step 5A ⑮): الرصيد المتبقي ≠ تكلفة النداء.
+        // سطور معلومة من غير `ok` (ℹ️) — آخر نداء شوبيفاي في الفحص ده نفسه.
+        checks.push({
+          label: 'شوبيفاي throttleStatus (الرصيد)',
+          detail: _lastThrottle
+            ? `${_lastThrottle.currentlyAvailable ?? '—'} من ${_lastThrottle.maximumAvailable ?? '—'} · استرجاع ${_lastThrottle.restoreRate ?? '—'}/ث`
+            : 'مفيش قراءة — شوبيفاي ما رجّعتش extensions.cost',
+        });
+        checks.push({
+          label: 'شوبيفاي actualQueryCost (آخر نداء)',
+          detail: _lastQueryCost
+            ? `${_lastQueryCost.op}: فعلي ${_lastQueryCost.actual ?? '—'} · مطلوب ${_lastQueryCost.requested ?? '—'}`
+            : 'مفيش قراءة — شوبيفاي ما رجّعتش extensions.cost',
         });
         checks.push({ ok: true, label: 'الـ Origin', detail: request.headers.get('Origin') || '—' });
         checks.push({ ok: true, label: 'نسخة الـ Worker', detail: WORKER_VERSION });
