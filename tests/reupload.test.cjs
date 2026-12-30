@@ -412,6 +412,18 @@ const idx = (w, name) => w.calls.indexOf(name);
     ok('مفيش دورة مفتوحة = منع', nc.body.blocked?.code === 'NO_OPEN_CYCLE', nc.body.blocked);
   }
 
+  console.log('⑩ شحنة أقدم من الأوردر (رقم متكرر)');
+  {
+    const stale = ship('22641446', 10, 45, { createdAt: '2022-05-01T10:00:00Z' });
+    const r = await lookup(makeWorld({ shipments: [ship('1111111111', 10, 10), stale] }));
+    ok('شحنة قديمة اتسلّمت مابتمنعش وماتتلغيش', !r.body.blocked && r.body.cancel.join() === '1111111111'
+      && r.body.shipments.some((s) => s.role === 'foreign'), r.body);
+    const only = await lookup(makeWorld({ shipments: [stale], trackS1: null, tags: [] }));
+    ok('لوحدها مش دليل رفع سابق', only.body.blocked?.code === 'NEVER_UPLOADED', only.body);
+    const cur = await lookup(makeWorld({ shipments: [ship('22641446', 10, 45)] }));
+    ok('شحنة بعد الأوردر اتسلّمت لسه بتمنع', cur.body.blocked?.code === 'DELIVERED', cur.body);
+  }
+
   console.log(`\n${pass} ✅  ${fail} ❌`);
   process.exit(fail ? 1 : 0);
 })().catch((e) => { console.error(e); process.exit(1); });
