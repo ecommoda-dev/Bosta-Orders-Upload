@@ -3,6 +3,8 @@
 // skills: worker-builder v4.6.1 · html-builder v7.2.0 · constants v6.5.0 (§1 API Version بس) ·
 //         bosta-api-helper v5.0.0 (§REUPLOAD على v7.1.0) · shopify-graphql-helper v3.4.0 (§1B ترقية 2026-10 بس) ·
 //         order-lifecycle v1.19.0 — 28-12-2026
+// v2.42.1 (30-12-2026 · `#72334`) — إعادة الرفع: شحنة اتعملت **قبل الأوردر نفسه** (نفس الـ `businessReference`
+//   من ترقيم قديم) مش بتاعته — `role: 'foreign'`: مابتمنعش، مابتتلغيش، ومش دليل رفع سابق. §REUPLOAD::foreign.
 // v2.42.0 (28-12-2026) — worker-builder v4.6.1: `getAccessToken` بـ retry + backoff (`OAUTH_MAX_ATTEMPTS = 3` · ⑯ ②)
 //   · `shopifyGQL` بتلتقط `extensions.cost` (⑮) و`diag` بيعرض `throttleStatus` و`actualQueryCost` كسطرين ℹ️
 //   · `check-log-values.mjs` → v3.2 (+ تعبير `logRow` بحرفه في `dynamicTypes`). صفر تغيير في منطق الرفع.
@@ -198,7 +200,7 @@ const TOOL_NAME      = 'bosta_orders_upload';    // s1 — الشحن العاد
 const TOOL_NAME_RE   = 'bosta_exchange_export';  // الاسترجاع/الاستبدال — القيمة التاريخية، ٥٦٦ صف من 05-05-2026
 // تاب السجل بيقرا الاتنين — من غير ده الدمج بيقطع تاريخ الموظف نُصّين.
 const LOG_TOOLS      = [TOOL_NAME, TOOL_NAME_RE];
-const WORKER_VERSION = '2.42.0';
+const WORKER_VERSION = '2.42.1';
 const API_VERSION    = '2026-10';
 
 // ─── §CONSTANTS::jobs ───
@@ -5101,6 +5103,8 @@ const REUP_S2_TARGET = {
   'Ready':                JOB_EXCHANGE,
 };
 const REUP_LOCK_TTL_MS = 120000;
+// §REUPLOAD::foreign — هامش أمان لفرق الساعات بين بوسطة وشوبيفاي
+const REUP_FOREIGN_MARGIN_MS = 24 * 60 * 60 * 1000;
 const REUP_JOB_LABEL = { [JOB_S1]: 'شحن عادي', [JOB_RETURN]: 'استرجاع', [JOB_EXCHANGE]: 'استبدال', '?': 'نوع غير معروف' };
 
 // ─── §REUPLOAD::input ───
@@ -5409,7 +5413,16 @@ async function reupLookup(env, token, catalog, query) {
   }
 
   // ─── تصنيف كل شحنة ───
+  const orderCreated = Date.parse(order.createdAt) || null;
   for (const s of out.shipments) {
+    // 🔴 §REUPLOAD::foreign — شحنة أقدم من الأوردر مستحيل تكون بتاعته (`#72334`: شحنة قديمة اتسلّمت
+    //    بنفس الرقم). من غير تاريخ مقروء من الناحيتين = السلوك القديم (منع).
+    const shipCreated = Date.parse(s.createdAt) || null;
+    if (orderCreated && shipCreated && shipCreated < orderCreated - REUP_FOREIGN_MARGIN_MS) {
+      s.role = 'foreign';
+      warnings.push(`الشحنة ${s.trackingNumber} أقدم من الأوردر نفسه (رقم متكرر من أوردر قديم) — اتسابت زي ما هي`);
+      continue;
+    }
     const inFamily = family.has(s.jobType) || s.jobType === '?';
     if (!inFamily) { s.role = 'other'; continue; }
     if (s.cls === 'gone') { s.role = 'gone'; continue; }
@@ -5446,7 +5459,9 @@ async function reupLookup(env, token, catalog, query) {
 
   if (scanned) {
     const sc = out.shipments.find((s) => s.trackingNumber === scanned);
-    if (sc && sc.role === 'other') {
+    if (sc && sc.role === 'foreign') {
+      block('SCANNED_OTHER', `البوليصة ${scanned} أقدم من الأوردر ${order.name} — مش بتاعته. ابحث برقم الأوردر.`);
+    } else if (sc && sc.role === 'other') {
       block('SCANNED_OTHER',
         `البوليصة ${scanned} لشحنة ${REUP_JOB_LABEL[sc.jobType]} — ومش هي الشحنة اللي الأوردر مستني رفعها دلوقتي (${job.isRE ? REUP_JOB_LABEL[jobType] : 'شحن عادي'}). راجع رقم الأوردر أو ابحث بيه.`);
     } else if (sc && sc.role === 'history') {
@@ -5459,7 +5474,7 @@ async function reupLookup(env, token, catalog, query) {
   const hasMarks = jobType === JOB_S1
     ? !!(trackS1 || tags.includes(job.tag))
     : !!(trackS2 || tags.includes(job.tag));
-  const evidence = out.shipments.some((s) => s.role !== 'other')
+  const evidence = out.shipments.some((s) => s.role !== 'other' && s.role !== 'foreign')
     || hasMarks
     || (await reupHistoryCount(env.DB, job, order.name)) > 0;
   if (!evidence) {
