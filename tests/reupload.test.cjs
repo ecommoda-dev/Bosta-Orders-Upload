@@ -295,7 +295,7 @@ const idx = (w, name) => w.calls.indexOf(name);
     ok('نجاح برقم التتبع الجديد', r.body.ok && r.body.status === 'success' && r.body.row.trackingNumber === '2222222222', r.body);
     ok('الإلغاء قبل الإنشاء', idx(w, 'bosta:terminate:1111111111') >= 0 && idx(w, 'bosta:terminate:1111111111') < idx(w, 'bosta:create'), w.calls);
     ok('رقم التتبع الجديد اتكتب', w.mfSet.some((m) => m.key === 'bosta_tracking_number_s1' && m.value === '2222222222'), w.mfSet);
-    ok('سجل الإلغاء والرفع', JSON.stringify(types(w)) === JSON.stringify(['s1_cancelled', 'uploaded']), types(w));
+    ok('سجل الإلغاء والرفع', JSON.stringify(types(w)) === JSON.stringify(['s1_cancelled', 'uploaded', 'update']), types(w));
     ok('سجل الرفع بيقول بدل أنهي', w.logs[1].extra.reupload?.replaced?.[0] === '1111111111' && w.logs[1].notes.startsWith('إعادة رفع (بدل 1111111111)'), w.logs[1]);
     ok('مفيش مسح علامات', !w.tagRemoved.length && !w.mfDeleted.length);
     ok('القفل اتفك', w.locks.size === 0);
@@ -463,6 +463,37 @@ const idx = (w, name) => w.calls.indexOf(name);
     const w = makeWorld({ details: { 1111111111: addr() } });
     await redo(w, { reuseAddress: '1111111111', override: { forceProvince: true } });
     ok('اختيار الموظف بيغلب القديم', !w.created[0]?.dropOffAddress?.districtId, w.created[0]?.dropOffAddress);
+  }
+
+  console.log('⑫ حالة الأوردر بعد إعادة الرفع');
+  const stat = (w) => w.mfSet.filter((m) => m.key === 'manual_status' || m.key === 'status_2_r_e').map((m) => `${m.key}=${m.value}`);
+  const change = (w) => w.logs.filter((l) => l.tool === 'metafields_change');
+  {
+    const w = makeWorld({ s1: 'Ready' });
+    const r = await redo(w);
+    ok('SEND ⇒ Confirmed + Edit', stat(w).join() === 'manual_status=Confirmed + Edit' && r.body.statusReset?.from === 'Ready', stat(w));
+    ok('صف metafields_change', change(w).length === 1 && change(w)[0].extra.metafieldKey === 'manual_status' && change(w)[0].valueAfter === 'Confirmed + Edit', change(w));
+  }
+  {
+    const w = makeWorld({ s1: 'Confirmed + Edit' });
+    const r = await redo(w);
+    ok('الحالة كده أصلًا = مفيش كتابة ولا صف', r.body.status === 'success' && !stat(w).length && !change(w).length, stat(w));
+  }
+  {
+    const exch = cycle({ exchangeLineItems: { edges: [{ node: { quantity: 1, lineItems: [{ id: 'l2', sku: 'SKU-B', name: 'SKU-B', originalUnitPriceSet: { shopMoney: { amount: '1650' } } }] } }] } });
+    const w = reWorld({ s2: 'Ready', returns: [exch], shipments: [ship('1111111111', 30, 10)] });
+    const r = await redo(w, { jobType: 'exchange' });
+    ok('EXCHANGE ⇒ Confirmed + EXCHANGE', r.body.status === 'success' && stat(w).join() === 'status_2_r_e=Confirmed + EXCHANGE', { s: r.body, st: stat(w) });
+  }
+  {
+    const w = reWorld({ s2: 'In-Return' });
+    await redo(w, { jobType: 'return' });
+    ok('الاسترجاع مابيرجعش', !stat(w).some((x) => x.includes('Confirmed')), stat(w));
+  }
+  {
+    const w = makeWorld({ s1: 'Ready', createResults: [() => jr(400, { success: false, errorCode: 1000, message: 'bad' })] });
+    await redo(w);
+    ok('الإنشاء فشل = الحالة ما اتلمستش', !stat(w).length, stat(w));
   }
 
   console.log(`\n${pass} ✅  ${fail} ❌`);
