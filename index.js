@@ -3,6 +3,10 @@
 // skills: worker-builder v4.6.1 · html-builder v7.2.0 · constants v6.5.0 (§1 API Version بس) ·
 //         bosta-api-helper v5.0.0 (§REUPLOAD على v7.1.0) · shopify-graphql-helper v3.4.0 (§1B ترقية 2026-10 بس) ·
 //         order-lifecycle v1.19.0 — 28-12-2026
+// v2.43.0 (31-12-2026) — إعادة الرفع: لو العنوان على شوبيفاي هو نفس `firstLine` الشحنة القديمة،
+//   `reupload_lookup` بيرجّع `addressReuse.override` (نفس محافظة/مدينة/منطقة ودرجة القديمة، مقروءة من
+//   `GET` للبوليصة) و`reupload` بيطبّقها لما الواجهة تبعت `reuseAddress`. اختيار الموظف اليدوي بيغلب.
+//   كل شحنة بقى معاها `address`. §REUPLOAD::sameAddress.
 // v2.42.1 (30-12-2026 · `#72334`) — إعادة الرفع: شحنة اتعملت **قبل الأوردر نفسه** (نفس الـ `businessReference`
 //   من ترقيم قديم) مش بتاعته — `role: 'foreign'`: مابتمنعش، مابتتلغيش، ومش دليل رفع سابق. §REUPLOAD::foreign.
 // v2.42.0 (28-12-2026) — worker-builder v4.6.1: `getAccessToken` بـ retry + backoff (`OAUTH_MAX_ATTEMPTS = 3` · ⑯ ②)
@@ -200,7 +204,7 @@ const TOOL_NAME      = 'bosta_orders_upload';    // s1 — الشحن العاد
 const TOOL_NAME_RE   = 'bosta_exchange_export';  // الاسترجاع/الاستبدال — القيمة التاريخية، ٥٦٦ صف من 05-05-2026
 // تاب السجل بيقرا الاتنين — من غير ده الدمج بيقطع تاريخ الموظف نُصّين.
 const LOG_TOOLS      = [TOOL_NAME, TOOL_NAME_RE];
-const WORKER_VERSION = '2.42.1';
+const WORKER_VERSION = '2.43.0';
 const API_VERSION    = '2026-10';
 
 // ─── §CONSTANTS::jobs ───
@@ -4104,6 +4108,7 @@ async function logRow(env, row, employee, job = S1_JOB) {
         //    فنسبة نجاح المطابقة **مش قابلة للقراءة من السجل** (v2.5.0).
         district_overridden: !!row.districtOverridden,
         degree_forced:   row.degreeForced,
+        address_reused:  row.addressReused || null,   // v2.43.0 — نفس عنوان الشحنة القديمة
         actions:         row.actions,
         // 🔴 قايمتين منفصلتين في السجل كمان (v2.7.0): `warnings` = حاجة ناقصة
         //    محتاجة تدخّل · `advisories` = ملحوظة على عملية تمّت. أي تقرير
@@ -4784,6 +4789,7 @@ function buildReLogRow(r, order, job, employee, now) {
       // نفس حقول §UPLOAD::logRow بالحرف — الوضعين بيتقروا مع بعض
       district_overridden: !!r.districtOverridden,
       degree_forced: r.degreeForced,
+      address_reused: r.addressReused || null,
       district_sent: r.districtSent,
       zone_sent: r.zoneSent || null,
       zone_rule: r.zoneRule || null,
@@ -5208,19 +5214,23 @@ async function reupBostaGet(env, tn) {
     return (raw?.data && typeof raw.data === 'object' && !Array.isArray(raw.data)) ? raw.data : raw;
   } finally { clearTimeout(timer); }
 }
-async function reupAttachContents(env, shipments) {
-  const need = (shipments || [])
-    .filter((s) => s.role !== 'gone' && (!s.contents.length || s.contents.some((c) => !c.description)))
-    .slice(0, REUP_MAX_DETAIL_FETCH);
-  await Promise.all(need.map(async (s) => {
+async function reupAttachDetails(env, shipments) {
+  await Promise.all(shipments.slice(0, REUP_MAX_DETAIL_FETCH).map(async (s) => {
+    if (s.detailsRead) return;
+    s.detailsRead = true;
     try {
       const full = await reupBostaGet(env, s.trackingNumber);
       const contents = reupContents(full, s.jobType);
       if (contents.length) s.contents = contents;
+      s.address = reupAddress(full, s.jobType) || s.address;
     } catch (e) {
       s.contentsError = e.name === 'AbortError' ? 'بوسطة اتأخرت في الرد' : e.message;
     }
   }));
+}
+async function reupAttachContents(env, shipments) {
+  await reupAttachDetails(env, (shipments || [])
+    .filter((s) => !s.detailsRead && s.role !== 'gone' && (!s.contents.length || s.contents.some((c) => !c.description))));
 }
 
 function reupShipment(d) {
@@ -5244,6 +5254,7 @@ function reupShipment(d) {
     businessReference: cleanText(d?.businessReference) || null,
     cls,
     contents: reupContents(d, reupShipmentJob(d)),
+    address: reupAddress(d, reupShipmentJob(d)),
   };
 }
 
@@ -5272,6 +5283,62 @@ async function reupReadOrder(env, token, gid) {
   return (data.data?.nodes || []).find(Boolean) || null;
 }
 
+// ─── §REUPLOAD::sameAddress (v2.43.0) ───
+// العنوان المتخزّن على الشحنة القديمة: الاسترجاع (25) بيشيل عنوان العميل في `pickupAddress`.
+function reupAddress(d, job) {
+  const a = job === JOB_RETURN ? d?.pickupAddress : d?.dropOffAddress;
+  if (!a?.city?._id) return null;
+  return {
+    cityId: a.city._id, cityName: cleanText(a.city.name), cityNameAr: cleanText(a.city.nameAr),
+    zoneId: a.zone?._id || null, zoneName: cleanText(a.zone?.name), zoneNameAr: cleanText(a.zone?.nameAr),
+    districtId: a.district?._id || null, districtName: cleanText(a.district?.name), districtNameAr: cleanText(a.district?.nameAr),
+    firstLine: cleanText(a.firstLine),
+  };
+}
+
+// 🔴 `firstLine` = «address1 - address2, city- province» (نفس بناء الـ payload). المحافظة بتتقارن
+//    لوحدها: الأداة بتعدّل محافظة شوبيفاي بعد الرفع لما الموظف يغيّر محافظة بوسطة، وده مش تغيير عنوان.
+function reupSameAddressText(sa, old) {
+  const i = old.firstLine.lastIndexOf('- ');
+  if (i < 0) return false;
+  const base = normText([sa?.address1, sa?.address2, sa?.city].filter(Boolean).join(' '));
+  if (!base || base !== normText(old.firstLine.slice(0, i))) return false;
+  const row = PROVINCE_BY_CODE.get(String(sa?.provinceCode || '').toUpperCase())
+    || PROVINCE_BY_NAME.get(String(sa?.province || '').toLowerCase());
+  return normText(old.firstLine.slice(i + 2)) === normText(sa?.province) || row?.cityId === old.cityId;
+}
+
+// نفس العنوان ⇒ نفس محافظة ومدينة ومنطقة ودرجة الشحنة القديمة، بشكل `override` اللي مسار الرفع
+// بيتحقق منه أصلًا. 🔴 الاختيار القديم مابقاش متاح = مفيش إعادة استخدام (مش نزول درجة صامت).
+function reupAddressReuse(order, catalog, shipment, plan) {
+  const old = shipment.address;
+  const out = { trackingNumber: shipment.trackingNumber, same: null, override: null, reason: null };
+  if (!old?.firstLine) { out.reason = 'معرفناش نقرا عنوان الشحنة القديمة من بوسطة'; return out; }
+  out.same = reupSameAddressText(order.shippingAddress, old);
+  if (!out.same) return out;
+  if (!plan?.ok) { out.reason = 'المحافظة على شوبيفاي مش معروفة'; return out; }
+  const city = catalog.cities.find((c) => c.cityId === old.cityId);
+  if (!city) { out.reason = 'محافظة الشحنة القديمة مش موجودة في كتالوج بوسطة'; return out; }
+  const base = { cityId: city.cityId, cityName: city.cityName, cityNameAr: city.cityAr || '' };
+  if (old.districtId) {
+    const d = availableDistricts(city).list.find((x) => x.id === old.districtId);
+    if (!d) { out.reason = 'منطقة الشحنة القديمة مابقتش متاحة للتسليم'; return out; }
+    out.override = { ...base, districtId: d.id, districtName: d.name, districtNameAr: d.nameAr || '',
+      districtZoneName: d.zone || '', districtZoneNameAr: d.zoneAr || '' };
+    return out;
+  }
+  if (plan.mode === 'coverageBlocked') { out.reason = 'العنوان خارج تغطية بوسطة'; return out; }
+  if (old.zoneId) {
+    const z = resolveZoneOverride(catalog, city.cityId, old.zoneId);
+    if (!z) { out.reason = 'مدينة الشحنة القديمة مابقتش متاحة للتسليم'; return out; }
+    out.override = { ...base, forceZone: true, zoneId: z.zoneId, zoneName: z.zoneName,
+      zoneNameAr: old.zoneNameAr };
+    return out;
+  }
+  out.override = { ...base, forceProvince: true };
+  return out;
+}
+
 // ─── §REUPLOAD::history ───
 // دليل رفع سابق من سجل الأداة — بيفضل بعد مسح التاج/الميتافيلد (رفع جديد فشل بعد الإلغاء).
 const REUP_HISTORY_TYPES = [
@@ -5289,7 +5356,7 @@ async function reupHistoryCount(db, job, orderName) {
 // ─── §REUPLOAD::lookup ───
 // قراءة فقط (شوبيفاي · بوسطة · D1) — مفيش ولا كتابة. `reupload` بيعيده كامل
 // قبل أي فعل، فالقرار مابيتاخدش من نسخة الشاشة.
-async function reupLookup(env, token, catalog, query) {
+async function reupLookup(env, token, catalog, query, { address = false } = {}) {
   let orderNum = query.value;
   let scanned = null;
 
@@ -5365,6 +5432,7 @@ async function reupLookup(env, token, catalog, query) {
     },
     jobType, jobLabel: jobType ? REUP_JOB_LABEL[jobType] : null,
     scanned, shipments, cancel: [], blocked: null, warnings, shopifyTracking: null, row: null,
+    addressReuse: null,
   };
   const block = (code, message) => { if (!out.blocked) out.blocked = { code, message }; };
 
@@ -5489,6 +5557,17 @@ async function reupLookup(env, token, catalog, query) {
       : buildReRow(reOrder, catalog, job, analysis);
   }
 
+  // ─── عنوان الشحنة القديمة (v2.43.0) ───
+  // الأحدث في قايمة الإلغاء هي المرجع. العرض بيقرا كمان شحنات «مانعة».
+  if (address) {
+    await reupAttachDetails(env, out.shipments.filter((s) => s.role === 'cancel' || s.role === 'block'));
+    const old = out.shipments.find((s) => s.role === 'cancel');
+    if (catalog && old && !out.blocked) {
+      const source = jobType === JOB_S1 ? order : reOrder;
+      out.addressReuse = reupAddressReuse(source, catalog, old, resolveAddress(source, catalog));
+    }
+  }
+
   return { ...out, _raw: { order, reOrder, analysis } };
 }
 
@@ -5555,7 +5634,10 @@ async function reupRun(env, token, catalog, body) {
       error: 'فيه إعادة رفع شغّالة على نفس الأوردر دلوقتي — استنى دقيقة وابحث تاني' } };
   }
   try {
-    const look = await reupLookup(env, token, catalog, { method: 'order', value: orderNum });
+    // `reuseAddress` = بوليصة الشحنة اللي الموظف شاف إن عنوانها هيتاخد زي ما هو
+    const reuseAddress = cleanText(body.reuseAddress);
+    const look = await reupLookup(env, token, catalog, { method: 'order', value: orderNum },
+      { address: !!reuseAddress });
     if (!look.ok) return { status: 409, json: { ok: false, code: look.code, error: look.error } };
     if (look.blocked) return { status: 409, json: { ok: false, code: look.blocked.code, error: look.blocked.message } };
     if (look.jobType !== job.jobType) {
@@ -5569,13 +5651,24 @@ async function reupRun(env, token, catalog, body) {
     if ((look.shopifyTracking || null) !== (cleanText(body.expectedTracking) || null)) {
       return { status: 409, json: { ok: false, code: 'TRACKING_CHANGED', error: 'رقم التتبع على الأوردر اتغيّر (حد تاني رفعه؟) — ابحث تاني' } };
     }
-    return { status: 200, json: await reupExecute(env, token, catalog, job, employee, look, body.override || null) };
+    let override = body.override || null;
+    let reused = false;
+    if (!override && reuseAddress) {
+      const r = look.addressReuse;
+      if (!r?.override || r.trackingNumber !== reuseAddress) {
+        return { status: 409, json: { ok: false, code: 'ADDRESS_CHANGED',
+          error: 'عنوان الأوردر أو الشحنة القديمة اتغيّر (أو معرفناش نقراه) — ابحث تاني وراجع العنوان' } };
+      }
+      override = r.override;
+      reused = true;
+    }
+    return { status: 200, json: await reupExecute(env, token, catalog, job, employee, look, override, reused) };
   } finally {
     await reupReleaseLock(env.DB, gid);
   }
 }
 
-async function reupExecute(env, token, catalog, job, employee, look, override) {
+async function reupExecute(env, token, catalog, job, employee, look, override, reused = false) {
   const { order, reOrder } = look._raw;
   // شحنة دورة أقدم لسه ماسكة المرجع الفريد = نفس حالة «الدورة اتفتحت تاني»
   // (§RE-UPLOAD::reopenedCycleRef) — حتى لو علامة الرفع اتمسحت من محاولة سابقة.
@@ -5614,6 +5707,12 @@ async function reupExecute(env, token, catalog, job, employee, look, override) {
   row.warnings = row.warnings || [];
   row.advisories = row.advisories || [];
   row.actions = row.actions || [];
+  // اختيار منسوخ من الشحنة القديمة مش «تدخّل يدوي» — مايتعدّش في قياس المطابقة
+  if (reused) {
+    row.addressReused = true;
+    row.districtOverridden = false;
+    row.degreeForced = null;
+  }
 
   let orphaned = false, unknownState = false;
 
@@ -6363,7 +6462,7 @@ export default {
         if (q.error) return json({ ok: false, error: q.error }, 400, request);
         const token = await getAccessToken(env);
         const catalog = await getCatalog(env);
-        const { _raw, ...data } = await reupLookup(env, token, catalog, q);
+        const { _raw, ...data } = await reupLookup(env, token, catalog, q, { address: true });
         if (data.ok) await reupAttachContents(env, data.shipments);
         return json({ version: WORKER_VERSION, ...data }, 200, request);
       }
