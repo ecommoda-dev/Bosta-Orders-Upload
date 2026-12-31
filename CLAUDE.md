@@ -1939,3 +1939,14 @@ git show <sha>:index.js
 - `extra.address_reused` (مش بيتعد `district_overridden`/`degree_forced`).
 - الواجهة (الهبّين): جدول واحد — القديمة أحمر والجديدة أزرق والمختلف أصفر · المنتجات سطر لكل صنف.
 
+---
+
+## v2.44.0 (31-12-2026 · طلب أحمد) — إعادة الرفع بترجّع حالة الأوردر
+- بعد ما الشحنة الجديدة تتعمل (برقم تتبع مؤكَّد): **SEND ⇒ `manual_status = Confirmed + Edit`** ·
+  **EXCHANGE ⇒ `status_2_r_e = Confirmed + EXCHANGE`**. الاسترجاع زي ما هو. §REUPLOAD::statusReset.
+- ده استثناء من قاعدة «الأداة مابتلمسش `manual_status`» — **في إعادة الرفع بس**.
+- مفيش شحنة جديدة مؤكَّدة = الحالة ما تتلمسش. فشل الكتابة (أو فشل رقم التتبع) = الصف أصفر «حدّث يدويًا».
+- `metafields_change` صف لكل تغيير فعلي (`source: 'reupload'`) · `extra.status_reset` · `printing_time_*` ما بيتلمسش.
+- 🔴 `Ready → Confirmed + EXCHANGE` مش في جدول انتقالات `ecommoda-order-lifecycle` — قرار أحمد 31-12-2026،
+  ومحتاج يتسجّل في المهارة.
+

@@ -3,6 +3,9 @@
 // skills: worker-builder v4.6.1 · html-builder v7.2.0 · constants v6.5.0 (§1 API Version بس) ·
 //         bosta-api-helper v5.0.0 (§REUPLOAD على v7.1.0) · shopify-graphql-helper v3.4.0 (§1B ترقية 2026-10 بس) ·
 //         order-lifecycle v1.19.0 — 28-12-2026
+// v2.44.0 (31-12-2026) — إعادة الرفع بترجّع حالة الأوردر بعد ما الشحنة الجديدة تتعمل (طلب أحمد):
+//   SEND ⇒ `custom.manual_status = Confirmed + Edit` · EXCHANGE ⇒ `custom.status_2_r_e = Confirmed + EXCHANGE`.
+//   الاسترجاع زي ما هو. §REUPLOAD::statusReset.
 // v2.43.0 (31-12-2026) — إعادة الرفع: لو العنوان على شوبيفاي هو نفس `firstLine` الشحنة القديمة،
 //   `reupload_lookup` بيرجّع `addressReuse.override` (نفس محافظة/مدينة/منطقة ودرجة القديمة، مقروءة من
 //   `GET` للبوليصة) و`reupload` بيطبّقها لما الواجهة تبعت `reuseAddress`. اختيار الموظف اليدوي بيغلب.
@@ -204,7 +207,7 @@ const TOOL_NAME      = 'bosta_orders_upload';    // s1 — الشحن العاد
 const TOOL_NAME_RE   = 'bosta_exchange_export';  // الاسترجاع/الاستبدال — القيمة التاريخية، ٥٦٦ صف من 05-05-2026
 // تاب السجل بيقرا الاتنين — من غير ده الدمج بيقطع تاريخ الموظف نُصّين.
 const LOG_TOOLS      = [TOOL_NAME, TOOL_NAME_RE];
-const WORKER_VERSION = '2.43.0';
+const WORKER_VERSION = '2.44.0';
 const API_VERSION    = '2026-10';
 
 // ─── §CONSTANTS::jobs ───
@@ -4108,6 +4111,7 @@ async function logRow(env, row, employee, job = S1_JOB) {
         //    فنسبة نجاح المطابقة **مش قابلة للقراءة من السجل** (v2.5.0).
         district_overridden: !!row.districtOverridden,
         degree_forced:   row.degreeForced,
+        status_reset:    row.statusReset || undefined,   // v2.44.0
         address_reused:  row.addressReused || null,   // v2.43.0 — نفس عنوان الشحنة القديمة
         actions:         row.actions,
         // 🔴 قايمتين منفصلتين في السجل كمان (v2.7.0): `warnings` = حاجة ناقصة
@@ -4755,7 +4759,7 @@ function buildReLogRow(r, order, job, employee, now) {
     //    فعلًا مكانها. وفي الاستبدال (`uploadStatus = null`) القيمتين
     //    بيفضلوا متساويين دايمًا: مفيش نقلة بتحصل في الرفع أصلًا.
     valueBefore: order.s2Status || job.expectedStatus,
-    valueAfter:  r.s2Written ? job.uploadStatus : (order.s2Status || job.expectedStatus),
+    valueAfter:  r.s2Written ? job.uploadStatus : r.statusReset?.to || (order.s2Status || job.expectedStatus),
     notes: reupNotePrefix(r) + (r.status === 'error'
       ? `فشل رفع ${job.label} على بوسطة — ${r.error}`
       : (() => {
@@ -4770,6 +4774,7 @@ function buildReLogRow(r, order, job, employee, now) {
       // «الشحنة اتعملت» و«الأوردر اتحرك».
       s2_status_written: !!r.s2Written,
       s2_status_after: r.s2Written ? job.uploadStatus : null,
+      status_reset: r.statusReset || undefined,   // v2.44.0
       tracking_number: r.trackingNumber,
       bosta_id: r.bostaId,
       uniqueBusinessReference: r.uref,
@@ -5668,6 +5673,34 @@ async function reupRun(env, token, catalog, body) {
   }
 }
 
+// ─── §REUPLOAD::statusReset (v2.44.0) ───
+// الشحنة الجديدة محتاجة تتطبع وتتغلّف من الأول، فالأوردر بيرجع لحالة «مؤكَّد». الاسترجاع مالوش طباعة.
+const REUP_STATUS_RESET = {
+  [JOB_S1]:       { key: 'manual_status', to: S1_CONFIRMED_EDIT, field: 'mfStatus' },
+  [JOB_EXCHANGE]: { key: MF_S2_STATUS.key, to: S2_STATUS_BY_JOB[JOB_EXCHANGE], field: 's2Status' },
+};
+
+// بترجّع `{ key, from, to }` لو الحالة اتغيّرت فعلًا، و`null` لو هي كده أصلًا.
+async function reupWriteStatus(env, token, order, jobType) {
+  const rule = REUP_STATUS_RESET[jobType];
+  if (!rule) return null;
+  const from = cleanText(order[rule.field]?.value);
+  if (from === rule.to) return null;
+  const data = await shopifyGQL(env, token, `
+    mutation ReupSetStatus($metafields: [MetafieldsSetInput!]!) {
+      metafieldsSet(metafields: $metafields) {
+        metafields { key value owner { ... on Order { id } } }
+        userErrors { field message }
+      }
+    }`, { metafields: [{ ownerId: order.id, namespace: 'custom', key: rule.key,
+      type: 'single_line_text_field', value: rule.to }] }, 'reupSetStatus');
+  const res = data.data?.metafieldsSet;
+  if (res?.userErrors?.length) throw new Error(res.userErrors.map((e) => e.message).join(' | '));
+  const written = res?.metafields?.find((m) => m.key === rule.key);
+  if (written?.value !== rule.to || written?.owner?.id !== order.id) throw new Error('شوبيفاي ما أكدتش كتابة الحالة');
+  return { key: rule.key, from, to: rule.to };
+}
+
 async function reupExecute(env, token, catalog, job, employee, look, override, reused = false) {
   const { order, reOrder } = look._raw;
   // شحنة دورة أقدم لسه ماسكة المرجع الفريد = نفس حالة «الدورة اتفتحت تاني»
@@ -5773,6 +5806,28 @@ async function reupExecute(env, token, catalog, job, employee, look, override, r
     }));
   }
 
+  // ─── حالة الأوردر (v2.44.0) — بس لما الشحنة الجديدة **مؤكَّدة** ───
+  let statusReset = null;
+  const rule = REUP_STATUS_RESET[job.jobType];
+  if (rule && row.trackingNumber && !unknownState) {
+    const manual = `حدّث custom.${rule.key} = ${rule.to} يدويًا`;
+    if (row.shopifyWriteFailed) {
+      row.status = 'warning';
+      row.warnings.push(`حالة الأوردر ما اتغيّرتش لأن كتابة رقم التتبع فشلت — ${manual}`);
+    } else {
+      try {
+        statusReset = await reupWriteStatus(env, token, order, job.jobType);
+        if (statusReset) {
+          row.statusReset = statusReset;
+          row.actions.push(`تحديث الحالة custom.${statusReset.key} = ${statusReset.to}`);
+        }
+      } catch (e) {
+        row.status = 'warning';
+        row.warnings.push(`الشحنة اترفعت لكن تحديث حالة الأوردر فشل: ${e.message} — ${manual}`);
+      }
+    }
+  }
+
   // ─── سجل الرفع نفسه — بنفس شكل الجدول ───
   const reupMeta = { replaced: state.cancelled.slice(), orphaned, unknownState };
   row.reupload = reupMeta;
@@ -5787,9 +5842,21 @@ async function reupExecute(env, token, catalog, job, employee, look, override, r
     if (row.logged === false) logged = false;
   }
 
+  if (statusReset) {
+    await safe(() => writeLogsBatch(env.DB, [{
+      timestamp: nowToSecond(), tool: 'metafields_change', type: 'update', employee,
+      orderId: logOrderId, orderName,
+      valueBefore: statusReset.from, valueAfter: statusReset.to,
+      notes: `${statusReset.key}: ${statusReset.from || '—'} → ${statusReset.to} (via ${job.tool} · reupload)`,
+      extra: { sourceTool: job.tool, metafieldKey: statusReset.key, newValue: statusReset.to,
+        workerTimestamp: new Date().toISOString(), jobType: job.jobType, source: 'reupload',
+        tracking_number: row.trackingNumber },
+    }]));
+  }
+
   return {
     ok: true, version: WORKER_VERSION, jobType: job.jobType, orderName,
-    status: row.status, row, cancelled: state.cancelled, orphaned, unknownState, logged, logError,
+    status: row.status, row, cancelled: state.cancelled, orphaned, unknownState, logged, logError, statusReset,
   };
 }
 
