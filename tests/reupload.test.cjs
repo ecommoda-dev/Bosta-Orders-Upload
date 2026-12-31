@@ -220,7 +220,7 @@ const idx = (w, name) => w.calls.indexOf(name);
     const r = await lookup(w);
     const c = r.body.shipments?.[0]?.contents || [];
     ok('استرجاع: الراجع بس (specs الافتراضي بيتهمل)', c.length === 1 && c[0].dir === 'back' && c[0].description === 'BACK x1', c);
-    ok('تفاصيل كاملة من البحث = من غير GET', !w.calls.some((x) => x.startsWith('bosta:get:')), w.calls);
+    ok('البوليصة بتتقرا مرة واحدة (للعنوان)', w.calls.filter((x) => x.startsWith('bosta:get:')).length === 1, w.calls);
   }
 
   console.log('① البحث برقم الأوردر');
@@ -422,6 +422,47 @@ const idx = (w, name) => w.calls.indexOf(name);
     ok('لوحدها مش دليل رفع سابق', only.body.blocked?.code === 'NEVER_UPLOADED', only.body);
     const cur = await lookup(makeWorld({ shipments: [ship('22641446', 10, 45)] }));
     ok('شحنة بعد الأوردر اتسلّمت لسه بتمنع', cur.body.blocked?.code === 'DELIVERED', cur.body);
+  }
+
+  console.log('⑪ نفس العنوان = نفس بيانات الشحنة القديمة');
+  const addr = (over = {}) => ({ dropOffAddress: { city: { _id: CITY, name: 'Cairo' }, zone: { _id: 'z1', name: 'Z', nameAr: 'ز' },
+    district: { _id: 'c1', name: 'Nasr City' }, firstLine: 'مدينة نصر شارع مصطفى النحاس, مدينة نصر- Cairo', ...over } });
+  const reuseRun = async (details, over = {}) => {
+    const w = makeWorld({ details: { 1111111111: details } });
+    const l = await lookup(w);
+    const r = await redo(w, { reuseAddress: '1111111111', ...over });
+    return { w, l, r, sent: w.created[0]?.dropOffAddress };
+  };
+  {
+    const { l, r, sent, w } = await reuseRun(addr());
+    ok('المنطقة القديمة بتتبعت', l.body.addressReuse?.same === true && sent?.districtId === 'c1' && r.body.status === 'success', { a: l.body.addressReuse, sent });
+    ok('متسجّل address_reused مش تدخّل يدوي', w.logs[1].extra.address_reused === true && w.logs[1].extra.district_overridden === false, w.logs[1].extra);
+  }
+  {
+    const { sent } = await reuseRun(addr({ district: null }));
+    ok('شحنة قديمة على المدينة = zoneId بس', sent?.zoneId === 'z1' && !sent.districtId, sent);
+  }
+  {
+    const { sent } = await reuseRun(addr({ district: null, zone: null }));
+    ok('شحنة قديمة على المحافظة = محافظة بس', sent?.city === 'Cairo' && !sent.districtId && !sent.zoneId, sent);
+  }
+  {
+    const { l, r, w } = await reuseRun(addr({ firstLine: 'شارع تاني خالص, مدينة نصر- Cairo' }));
+    ok('العنوان اتغيّر: مفيش إعادة استخدام ومفيش إلغاء', l.body.addressReuse?.same === false && !l.body.addressReuse.override
+      && r.status === 409 && r.body.code === 'ADDRESS_CHANGED' && !w.terminated.length, r.body);
+  }
+  {
+    const { l } = await reuseRun(addr({ firstLine: 'مدينه نصر  شارع مصطفي النحاس, مدينه نصر- Giza' }));
+    ok('فروق الكتابة ومحافظة اتعدّلت بعد الرفع = نفس العنوان', l.body.addressReuse?.same === true, l.body.addressReuse);
+  }
+  {
+    const { l } = await reuseRun(addr({ district: { _id: 'gone' } }));
+    ok('منطقة مابقتش متاحة: مفيش نزول درجة صامت', l.body.addressReuse?.same === true && !l.body.addressReuse.override && !!l.body.addressReuse.reason, l.body.addressReuse);
+  }
+  {
+    const w = makeWorld({ details: { 1111111111: addr() } });
+    await redo(w, { reuseAddress: '1111111111', override: { forceProvince: true } });
+    ok('اختيار الموظف بيغلب القديم', !w.created[0]?.dropOffAddress?.districtId, w.created[0]?.dropOffAddress);
   }
 
   console.log(`\n${pass} ✅  ${fail} ❌`);
